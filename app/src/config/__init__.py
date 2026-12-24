@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     LIQUIDATION_BUY_DAILY_LIMITS: Annotated[dict[str, Decimal], NoDecode] = {}
     # "<token address>=<Kraken pair against USD>". A purchase needs the market price of the base asset and of
     # everything bought, and is refused when it would cost more than that. Required for every base asset
-    # above; a position holding a token that is not listed is not bought.
+    # above; any other token that is not listed counts as worth nothing.
     LIQUIDATION_PRICE_PAIRS: Annotated[dict[str, str], NoDecode] = {}
     DATABASE_URL: str
     ABI_PATH: Path = ROOT_PATH / "src" / 'abi'
@@ -81,7 +81,7 @@ class Settings(BaseSettings):
         if not isinstance(value, str):
             return value
         pairs = _by_token(value)
-        if not all(re.fullmatch(r'[A-Za-z0-9.]{5,20}', pair) for pair in pairs.values()):
+        if not all(re.fullmatch(r'[A-Z0-9.]{2,15}USD', pair) for pair in pairs.values()):
             raise ValueError('a price pair must be a Kraken pair against USD, such as ETHUSD')
         return pairs
 

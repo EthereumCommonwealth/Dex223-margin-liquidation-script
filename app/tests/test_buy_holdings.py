@@ -19,10 +19,10 @@ from decimal import Decimal  # noqa: E402
 import pytest  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from web3 import AsyncWeb3  # noqa: E402
-from web3.exceptions import ContractLogicError  # noqa: E402
+from web3.exceptions import ContractLogicError, Web3RPCError  # noqa: E402
 
 from config import Settings, settings  # noqa: E402
-from core.contracts import BuyQuote, MarginModuleClient  # noqa: E402
+from core.contracts import BuyQuote, MarginModuleClient, PriceFeed  # noqa: E402
 from core.utils.w3 import load_abi  # noqa: E402
 from services import liquidator as liq_mod  # noqa: E402
 from services.market_price import NoMarketPrice  # noqa: E402
@@ -105,6 +105,7 @@ class Purchases:
 class Market:
     def __init__(self, prices):
         self.prices = prices
+        self.pairs = {token: "XUSD" for token in prices}
 
     async def usd(self, token):
         if token not in self.prices:
@@ -117,7 +118,7 @@ class Market:
 def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", cost=1_000_000_000,
           balance=10_000_000_000, allowance=0, leaves_loss=False, since=0, buy_error=None,
           lender=False, doubt=None, deposit=0, sale_data="0x08c379a0", under_water=False,
-          daily="100000", bought=(), prices=None, lost_receipt=False,
+          daily="100000", bought=(), prices=None, lost_receipt=False, broadcast_error=None, erc20=None,
           subject=FROZEN, assets=(WETH,), status=1):
     monkeypatch.setattr(liq_mod, "PositionRepository", Repo)
     monkeypatch.setattr(liq_mod, "PurchaseRepository", Purchases)
@@ -128,7 +129,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     svc.from_address, svc.liquidate_address = US, RECEIVER
     svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until = {}, {}, {}
     svc._busy, svc._buy_lock, svc._window_not_started = set(), asyncio.Lock(), set()
-    svc.frozen_positions = {7: 50}
+    svc.frozen_positions, svc._refused_until = {7: 50}, {}
     svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
     svc.daily_limits = {BASE: Decimal(daily)}
     # Each holding is 1,031 tokens, and a purchase costs 1,000 dollars unless the test says otherwise.
@@ -154,6 +155,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
 
     mm.subject_to_liquidation, mm.buy_quote, mm.underwater_since = read, quote, underwater
     mm.is_loss_liquidator, mm.feed_doubt = answer(lender), answer(doubt)
+    mm.price_feed = answer(PriceFeed(erc20, "", 0, 8, 0) if erc20 else None)
     mm.erc223_deposit, mm.under_water = answer(deposit), answer(under_water)
     token = Token(balance, allowance)
     mm.erc20 = lambda address: token
@@ -161,7 +163,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
 
     sent = []
 
-    async def send(call):
+    async def send(call, before_broadcast=None):
         if isinstance(call, tuple):
             sent.append(call)
         elif call.fn_name == "liquidate":
@@ -171,6 +173,9 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
         else:
             if buy_error:
                 raise ContractLogicError(buy_error)
+            await before_broadcast()
+            if broadcast_error:
+                raise broadcast_error
             sent.append((call.fn_name, [mm.contract.decode_function_input(c) for c in call.args[0]]))
         return Hash(b"\x11" * 32)
 
@@ -376,6 +381,49 @@ async def test_a_missing_market_price_stops_the_purchase(monkeypatch):
         del svc.market.prices[missing]
         await svc.liquidate(7, BLOCK)
         assert sent == []
+        # Not a failed attempt: a short outage must not cost the hour until our freeze lapses.
+        assert 7 in svc.frozen_positions and svc._liquidate_attempts == {}
+
+
+async def test_a_refused_purchase_is_tried_again_after_a_minute(monkeypatch):
+    svc, sent = build(monkeypatch)
+    price = svc.market.prices.pop(WETH)
+    for _ in range(5):
+        await svc.liquidate(7, BLOCK)
+    svc.market.prices[WETH] = price
+    await svc.liquidate(7, BLOCK)
+    assert sent == []  # too soon
+    svc._refused_until[7] -= liq_mod.REFUSED_RETRY
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == [7]
+
+
+async def test_dust_of_an_unlisted_token_does_not_block_the_purchase(monkeypatch):
+    svc, sent = build(monkeypatch, assets=(WETH, RECEIVER))
+    del svc.market.pairs[RECEIVER], svc.market.prices[RECEIVER]
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == [7]
+    assert [f.fn_name for f, _ in sent[-1][1]] == ["liquidateBuy", "liquidateBuy", "liquidate"]
+
+
+@pytest.mark.parametrize("erc20, bought", [(WETH, [7]), (None, [])])
+async def test_an_erc223_holding_uses_the_pair_of_its_erc20_version(monkeypatch, erc20, bought):
+    svc, _ = build(monkeypatch, assets=(RECEIVER,), erc20=erc20)
+    svc.market = Market({BASE: [Decimal(1)], WETH: [Decimal(1)]})
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == bought
+
+
+async def test_the_approval_never_exceeds_the_market_value(monkeypatch):
+    svc, sent = build(monkeypatch, prices={WETH: [Decimal("0.98")]})
+    await svc.liquidate(7, BLOCK)
+    assert sent[0] == ("approve", 1_010_380_000)  # 1,031 * 0.98, below the quote plus 2%
+
+
+async def test_a_refusal_inside_the_lender_window_waits_for_the_window(monkeypatch):
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", leaves_loss=True)
+    await svc.liquidate(7, BLOCK)
+    assert 7 in svc._loss_window_until and 7 not in svc.frozen_positions
 
 
 async def test_the_market_is_asked_again_after_the_approvals(monkeypatch):
@@ -395,6 +443,7 @@ async def test_a_purchase_counts_against_the_daily_limit(monkeypatch):
 
     bought_at = Purchases.rows[7][2]
     Purchases.rows[7] = (BASE, 1_020_000_000, bought_at - liq_mod.DAY - 1)  # a day later
+    svc._refused_until.clear()
     await svc.liquidate(8, BLOCK)
     assert Repo.liquidated == [7, 8]
 
@@ -406,7 +455,10 @@ async def test_the_approval_never_exceeds_what_is_left_for_the_day(monkeypatch):
 
 
 @pytest.mark.parametrize("case, kept", [
-    ({"buy_error": "execution reverted: MM34"}, True),   # no revert data here: not certain, so kept
+    ({"buy_error": "execution reverted: MM34"}, False),  # refused before it was signed
+    ({"broadcast_error": Web3RPCError("insufficient funds for gas")}, False),
+    ({"broadcast_error": Web3RPCError("already known")}, True),
+    ({"broadcast_error": TimeoutError()}, True),          # the node may have it
     ({"status": 0}, False),                               # mined and reverted: nothing was spent
     ({"lost_receipt": True}, True),                       # may still be mined
 ])
@@ -444,7 +496,8 @@ def test_limits_are_read_from_the_environment():
 @pytest.mark.parametrize("missing", [
     {"LIQUIDATION_BUY_DAILY_LIMITS": ""},
     {"LIQUIDATION_PRICE_PAIRS": f"{WETH}=ETHUSD"},
-    {"LIQUIDATION_PRICE_PAIRS": f"{BASE}=ETH USD&x=1"},
+    {"LIQUIDATION_PRICE_PAIRS": f"{BASE}=ETH&x=1USD"},
+    {"LIQUIDATION_PRICE_PAIRS": f"{BASE}=USDCEUR"},
 ])
 def test_buying_does_not_start_without_its_safeguards(missing):
     with pytest.raises(ValidationError):

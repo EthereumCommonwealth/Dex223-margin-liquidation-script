@@ -74,7 +74,7 @@ def build(monkeypatch, eth, subject, send_raises=None):
     svc._busy = set()
     svc._loss_window_until = {}
     svc._window_not_started = set()
-    svc.buy_limits = {}
+    svc.buy_limits, svc._refused_until = {}, {}
 
     class FakeMM:
         async def subject_to_liquidation(self, pid):

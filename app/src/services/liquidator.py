@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from web3 import AsyncWeb3
-from web3.exceptions import ContractLogicError
+from web3.exceptions import ContractLogicError, Web3RPCError
 from eth_account import Account
 from web3.types import BlockData, HexBytes, TxReceipt
 
@@ -45,8 +45,16 @@ MAX_UINT256 = 2 ** 256 - 1
 DAY = 24 * 3600
 
 
+# How long to leave a position alone after a purchase was refused for a reason that may pass.
+REFUSED_RETRY = 60
+
+
 class TxReverted(RuntimeError):
     pass
+
+
+class PurchaseRefused(Exception):
+    """The pool cannot take the sale and we may not buy right now: a limit, or a price we cannot confirm."""
 
 
 def freeze_age(subject: SubjectToLiquidation, now: int) -> int | None:
@@ -106,6 +114,7 @@ class LiquidatorService:
         self.buy_limits = settings.LIQUIDATION_BUY_LIMITS
         self.daily_limits = settings.LIQUIDATION_BUY_DAILY_LIMITS  # the same, over any 24 hours
         self.market = MarketPrice(settings.LIQUIDATION_PRICE_PAIRS)
+        self._refused_until: dict[int, float] = {}  # positionId -> when to look at a refused purchase again
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
         self._buy_lock = asyncio.Lock()
         if self.buy_limits:
@@ -237,6 +246,9 @@ class LiquidatorService:
         # but never liquidated. It also called set_liquidated() straight after send_raw_transaction,
         # recording a liquidation in the DB even when the transaction reverted or was dropped.
         frozen_block = self.frozen_positions.get(position_id)
+        if time.time() < self._refused_until.get(position_id, 0):
+            return
+        self._refused_until.pop(position_id, None)
         try:
             subject = await self.mm.subject_to_liquidation(position_id)
 
@@ -272,6 +284,11 @@ class LiquidatorService:
             self.frozen_positions.pop(position_id, None)
             self._liquidate_attempts.pop(position_id, None)
             logger.info(f"Liquidated position {position_id} in block {receipt['blockNumber']}")
+        except PurchaseRefused as e:
+            # Nothing was sent, so this is no failed attempt. The position stays queued: giving it up would
+            # leave it alone until our freeze lapses, an hour for what may be a moment's outage.
+            self._refused_until[position_id] = time.time() + REFUSED_RETRY
+            logger.warning(f"Not buying position {position_id}: {e}")
         except Exception as e:
             if "MM38" in str(e):
                 # The sale would leave the lender short, and for LENDER_WINDOW after the module first
@@ -329,7 +346,12 @@ class LiquidatorService:
                     or any(code in str(sale_error) for code in NOT_A_SALE_PROBLEM)):
                 raise
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
-            receipt = await self._buy_and_liquidate(position_id, now)
+            try:
+                receipt = await self._buy_and_liquidate(position_id, now)
+            except PurchaseRefused:
+                if "MM38" in str(sale_error):
+                    raise sale_error  # the lender-only window has its own, longer wait
+                raise
             if receipt is None:
                 raise
             return receipt
@@ -337,95 +359,100 @@ class LiquidatorService:
 
     async def _buy_and_liquidate(self, position_id: int, now: int) -> TxReceipt | None:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
-        reward in between. None when the purchase is not possible or not allowed."""
+        reward in between. None when there is nothing we ever buy, PurchaseRefused when not now."""
         async with self._buy_lock:
             quote = await self.mm.buy_quote(position_id)
-            if not quote.assets:
-                return None
-            refusal = await self._why_not_buy(position_id, quote, now)
-            if refusal:
-                logger.warning(f"Not buying position {position_id}: {refusal}")
-                return None
-
             base = quote.base_asset
+            if not quote.assets or base not in self.buy_limits:
+                return None
+            await self._require_may_buy(position_id, quote, now)
+
             token = self.mm.erc20(base)
             unit = 10 ** await token.functions.decimals().call()
-            max_cost = int(self.buy_limits[base] * unit)
             purchases = PurchaseRepository(session_factory=self.sf)
             spent = await purchases.spent(base, int(time.time()) - DAY, excluding=position_id)
-            left_today = int(self.daily_limits[base] * unit) - spent
-            balance = await token.functions.balanceOf(self.from_address).call()
-            if quote.cost > min(max_cost, left_today, balance):
-                logger.warning(
-                    f"Not buying position {position_id}: it costs {quote.cost} of {base}. The limit is {max_cost}, "
-                    f"{left_today} is left for these 24 hours, and the wallet holds {balance}"
-                )
-                return None
+            most = {
+                "the limit for one position": int(self.buy_limits[base] * unit),
+                "what is left of the daily limit": int(self.daily_limits[base] * unit) - spent,
+                "what the wallet holds": await token.functions.balanceOf(self.from_address).call(),
+                "what the market pays for the holdings": await self._market_worth(quote, unit),
+            }
+            for what, amount in most.items():
+                if quote.cost > amount:
+                    raise PurchaseRefused(f"it costs {quote.cost} of {base}, more than {what} ({amount})")
 
             # liquidateBuy takes no maximum price, so the allowance is the maximum: 2% above the quote
-            # for price moves until the transaction is mined, never above a limit.
+            # for price moves until the transaction is mined, never above any of those.
             allowance = await token.functions.allowance(self.from_address, self.mm.contract.address).call()
-            cap = min(quote.cost * 102 // 100, max_cost, left_today)
+            cap = min(quote.cost * 102 // 100, *most.values())
             if not quote.cost <= allowance <= cap:
                 if allowance > 0:  # USDT refuses to change a standing allowance
                     await self._approve(token, 0)
                 await self._approve(token, cap)
                 # Mining the approvals can take minutes.
-                refusal = await self._above_market(quote)
-                if refusal:
-                    logger.warning(f"Not buying position {position_id}: {refusal}")
-                    return None
+                worth = await self._market_worth(quote, unit)
+                if cap > worth:
+                    raise PurchaseRefused(f"the market now pays {worth} of {base} for the holdings")
 
             # An amount above the holding buys all of it, so a deposit made meanwhile leaves no rest.
             encode = self.mm.contract.encode_abi
             calls = [encode("liquidateBuy", args=[position_id, a, MAX_UINT256]) for a in quote.assets]
             calls.append(encode("liquidate", args=[position_id, self.liquidate_address]))
 
-            # Recorded before it is sent, so a crash or a lost receipt cannot hide a purchase from the daily
-            # limit. Taken back only when this attempt certainly spent nothing, and no earlier one may have.
-            first = await purchases.reserve(position_id, base, cap, int(time.time()))
+            # Recorded just before it is broadcast, so a crash or a lost receipt cannot hide a purchase from
+            # the daily limit. Taken back only when this attempt certainly spent nothing, and no earlier one
+            # may have.
+            first = False
+
+            async def record() -> None:
+                nonlocal first
+                first = await purchases.reserve(position_id, base, cap, int(time.time()))
+
             try:
-                tx_hash = await self.send(self.mm.contract.functions.multicall(calls))
+                tx_hash = await self.send(self.mm.contract.functions.multicall(calls), record)
                 logger.info(f"Buying the holdings of position {position_id} for about {quote.cost} of {base}")
                 return await self._mined(tx_hash, f"purchase and liquidation of position {position_id}")
-            except (ContractLogicError, TxReverted) as e:
-                if first and (isinstance(e, TxReverted) or is_revert(e)):
+            except (TxReverted, Web3RPCError) as e:
+                if first and (isinstance(e, TxReverted) or "insufficient funds" in str(e)):
                     await purchases.release(position_id)
                 raise
 
-    async def _why_not_buy(self, position_id: int, quote: BuyQuote, now: int) -> str | None:
+    async def _require_may_buy(self, position_id: int, quote: BuyQuote, now: int) -> None:
         base = quote.base_asset
-        if base not in self.buy_limits:
-            return f"no limit set for {base}"
         if quote.leaves_loss and not await self._may_realize_loss(position_id, now):
-            return "lender-only window"
+            raise PurchaseRefused("lender-only window")
         doubt = await self.mm.feed_doubt(base, quote.assets)
         if doubt:
             # We would pay the feed's price, and the pool refusing it may be the pool being right.
-            return f"the oracle reports {doubt}"
+            raise PurchaseRefused(f"the oracle reports {doubt}")
         if await self.mm.erc223_deposit(self.from_address, base):
             # The module takes the price from there, and does not fall back to the allowance.
-            return f"withdraw this wallet's ERC-223 deposit of {base} from the module first (withdraw223)"
-        return await self._above_market(quote)
+            raise PurchaseRefused(
+                f"withdraw this wallet's ERC-223 deposit of {base} from the module first (withdraw223)")
 
-    async def _above_market(self, quote: BuyQuote) -> str | None:
-        """Why the market does not back this purchase: it costs more than the holdings would sell for, or
-        there is no market price to tell."""
+    async def _market_worth(self, quote: BuyQuote, unit: int) -> int:
+        """What the holdings would sell for on the market, in units of the base asset."""
         try:
             _, base_ask = await self.market.usd(quote.base_asset)
-            cost = await self._whole(quote.base_asset, quote.cost) * base_ask
-            value = Decimal(0)
+            usd = Decimal(0)
             for asset, amount in zip(quote.assets, quote.amounts):
-                bid, _ = await self.market.usd(asset)
-                value += await self._whole(asset, amount) * bid
+                listed = await self._listed_version(asset)
+                if listed is None:
+                    # Worth nothing to us, but no reason to refuse: a borrower could add a speck of any
+                    # allowed token to keep us from buying the rest.
+                    continue
+                bid, _ = await self.market.usd(listed)
+                usd += Decimal(amount) / 10 ** await self.mm.erc20(asset).functions.decimals().call() * bid
         except NoMarketPrice as e:
-            return f"no market price ({e})"
-        if cost > value:
-            return f"it costs ${cost:.2f} and the market pays ${value:.2f} for the holdings"
-        return None
+            raise PurchaseRefused(f"no market price ({e})") from e
+        return int(usd / base_ask * unit)
 
-    async def _whole(self, token: str, amount: int) -> Decimal:
-        return Decimal(amount) / 10 ** await self.mm.erc20(token).functions.decimals().call()
+    async def _listed_version(self, asset: str) -> str | None:
+        """The address with a price pair: the asset itself, or the ERC-20 version of an ERC-223 token."""
+        if asset in self.market.pairs:
+            return asset
+        feed = await self.mm.price_feed(asset)
+        return feed.token if feed is not None and feed.token in self.market.pairs else None
 
     async def _may_realize_loss(self, position_id: int, now: int) -> bool:
         since = await self.mm.underwater_since(position_id)
@@ -449,7 +476,8 @@ class LiquidatorService:
             self.mm.contract.functions.liquidate(position_id, self.liquidate_address)
         )
 
-    async def send(self, call) -> HexBytes:
+    async def send(self, call, before_broadcast=None) -> HexBytes:
+        """before_broadcast runs once the transaction is signed, when only sending it is left."""
         if self._chain_id is None:
             self._chain_id = await self.w3.eth.chain_id
 
@@ -468,7 +496,9 @@ class LiquidatorService:
 
             priority_fee = max_priority_fee + 2_000_000_000  # +2 gwei
             base_fee = hist["baseFeePerGas"][-1]
-            max_fee = base_fee + priority_fee
+            # Room for the base fee to double. One transaction stuck below it would hold up every later one
+            # of this wallet. Only the actual base fee is charged.
+            max_fee = 2 * base_fee + priority_fee
 
             # A fixed 50M limit exceeds the per-transaction cap (EIP-7825, 2**24) and makes the node
             # demand 50M * maxFeePerGas up front, so every freeze and liquidation was rejected.
@@ -485,4 +515,6 @@ class LiquidatorService:
             })
 
             signed = self.w3.eth.account.sign_transaction(tx, private_key=settings.PRIVATE_KEY)
+            if before_broadcast is not None:
+                await before_broadcast()
             return await self.w3.eth.send_raw_transaction(signed.raw_transaction)

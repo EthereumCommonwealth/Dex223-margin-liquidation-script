@@ -59,9 +59,12 @@ LIQUIDATION_PRICE_PAIRS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=USDCUSD,0xb16
   database before they are sent, at up to 2% above the quote, so a restart does not reset the total. **A new database
   does.**
 - `LIQUIDATION_PRICE_PAIRS`: the [Kraken](https://docs.kraken.com/api/docs/rest-api/get-ticker-information) pair
-  against USD for the base asset and for each token you are willing to buy. The service does not pay more than the
-  holdings would sell for there, and does not buy when a token has no pair or Kraken does not answer. List the ERC-223
-  address of a token separately.
+  against USD for the base asset and for each token you are willing to buy (its ERC-20 address covers both versions).
+  The service never pays more than the holdings would sell for there, and does not buy while Kraken does not answer. A
+  token without a pair counts as worth nothing. Only the best bid is read, not how much it is for: list tokens with a
+  deep market only.
+- When a purchase is refused, it tries again a minute later.
+- Run one instance per database: the daily limit is not shared between processes that buy at the same moment.
 - The wallet must hold the base asset, plus ETH for gas. The asset must support `approve` and `transferFrom`.
 - The purchase and the closing `liquidate` go in one transaction. It approves the module for the quoted price plus
   2%, never more than a limit.

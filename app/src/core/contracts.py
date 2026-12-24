@@ -64,6 +64,8 @@ CONVERTER_ABI = [
      "inputs": [{"name": "token", "type": "address"}], "outputs": [{"name": "", "type": "address"}]}
     for name in ("getERC20OriginFor", "getERC20WrapperFor")
 ]
+# AnchoredOracle.MAX_PRICE_E18, in whole dollars.
+MAX_PRICE = 10 ** 18
 FEED_ABI = [
     {"type": "function", "name": "latestRoundData", "stateMutability": "view", "inputs": [],
      "outputs": [{"name": n, "type": t} for n, t in (
@@ -85,6 +87,7 @@ class PriceFeed:
     token: str  # the ERC-20 address it is stored under
     feed: str
     max_age: int
+    decimals: int
     last_report: int
 
 
@@ -129,8 +132,6 @@ class MarginModuleClient:
         self.w3 = w3
         self.address = address
         self.abi = abi
-        # Assets of positions, refreshed by get_position_pools(), which runs whenever they change.
-        self._assets: dict[int, list[str]] = {}
         self.contract: AsyncContract = w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
 
     async def get_position_pools(self, position_id: int, fee_tiers: list[int]) -> list[str]:
@@ -145,7 +146,6 @@ class MarginModuleClient:
         order = await self.contract.functions.orders(position[0]).call()  # [0] orderId
         base_asset = order[6]  # owner, id, whitelist, interestRate, duration, minLoan, baseAsset, ...
         assets = await self.contract.functions.getPositionAssets(position_id).call()
-        self._assets[position_id] = assets
         factory = self.w3.eth.contract(
             address=await self.contract.functions.factory().call(), abi=FACTORY_GET_POOL_ABI
         )
@@ -225,9 +225,19 @@ class MarginModuleClient:
         return self.w3.eth.contract(address=await self.contract.functions.priceOracle().call(), abi=abi)
 
     async def assets_of(self, position_id: int) -> list[str]:
-        if position_id not in self._assets:
-            self._assets[position_id] = await self.contract.functions.getPositionAssets(position_id).call()
-        return self._assets[position_id]
+        return await self.contract.functions.getPositionAssets(position_id).call()
+
+    async def oracle_has_feeds(self) -> bool:
+        """False for the oracle of a module from before AnchoredOracle."""
+        try:
+            await (await self._oracle(ORACLE_FEED_ABI)).functions.tokens(ADDRESS_ZERO).call()
+            return True
+        except BadFunctionCallOutput:
+            return False
+        except ContractLogicError as e:
+            if not is_revert(e):
+                raise
+            return False
 
     async def price_feed(self, token: str) -> PriceFeed | None:
         """The feed for either version of a token. None when the oracle has none for it."""
@@ -245,21 +255,22 @@ class MarginModuleClient:
             if config[1] == ADDRESS_ZERO:
                 return None
         incident = await oracle.functions.incidents(token).call()
-        return PriceFeed(token, config[1], config[2], incident[1])
+        return PriceFeed(token, config[1], config[2], config[3], incident[1])
 
     async def feed_is_down(self, feed: PriceFeed, now: int) -> bool:
-        """As AnchoredOracle sees it: no answer, or one that is not positive or too old. A wrong yes is
-        harmless, because poke() checks again."""
+        """As AnchoredOracle sees it (_feedPrice): no answer, or one that is not a usable price or not
+        fresh. A wrong yes costs only gas, because poke() checks again."""
         contract = self.w3.eth.contract(address=feed.feed, abi=FEED_ABI)
         try:
             _, answer, _, updated_at, _ = await contract.functions.latestRoundData().call()
         except BadFunctionCallOutput:
             return True
         except ContractLogicError as e:
-            if not is_revert(e):
+            if not is_revert(e) and not any(m in str(e) for m in ("invalid opcode", "out of gas")):
                 raise
             return True
-        return answer <= 0 or updated_at == 0 or now - updated_at > feed.max_age
+        return (not 0 < answer <= MAX_PRICE * 10 ** feed.decimals
+                or not 0 < updated_at <= now or now - updated_at > feed.max_age)
 
     async def poke(self, token: str):
         return (await self._oracle(ORACLE_FEED_ABI)).functions.poke(token)

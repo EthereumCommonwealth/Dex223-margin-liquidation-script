@@ -2,7 +2,8 @@ from __future__ import annotations
 import asyncio
 
 from loguru import logger
-from web3.exceptions import BadFunctionCallOutput, ContractLogicError
+from web3.exceptions import TransactionNotFound
+from web3.types import HexBytes
 
 from core.contracts import MarginModuleClient, PriceFeed
 from services.pools import PoolService
@@ -24,44 +25,58 @@ class FeedOutageReporter:
         self.mm = mm
         self.pools = pools
         self.send = send  # LiquidatorService.send
-        self._reported: dict[str, int] = {}  # token -> chain time of the last report we sent
+        self._reported: dict[str, tuple[int, HexBytes]] = {}  # token -> chain time and tx of our last report
 
     async def run(self) -> None:
         while True:
             try:
                 await self.check()
-            except (BadFunctionCallOutput, ContractLogicError) as e:
-                # Modules before AnchoredOracle have an oracle without feeds.
-                logger.debug(f"Price feeds could not be read from the oracle: {e!r}")
             except Exception as e:
                 logger.warning(f"Price feed check failed, continuing: {e!r}")
             await asyncio.sleep(CHECK_EVERY)
 
     async def check(self) -> None:
+        if not await self.mm.oracle_has_feeds():
+            return
         tokens: set[str] = set()
         for pid in await self.pools.open_positions():
-            tokens.update(await self.mm.assets_of(pid))
-        if not tokens:
-            return
-        feeds: dict[str, PriceFeed] = {}  # both versions of a token share one
-        for token in sorted(tokens):
-            feed = await self.mm.price_feed(token)
-            if feed is not None:
-                feeds[feed.token] = feed
-
-        now = (await self.mm.w3.eth.get_block("latest"))["timestamp"]
-        for token, feed in feeds.items():
-            if not await self.mm.feed_is_down(feed, now):
-                if self._reported.pop(token, None) is not None:
-                    logger.info(f"The price feed of {token} works again")
-                continue
-            # Someone else's report counts as well, and so does ours that is not mined yet.
-            if now - max(feed.last_report, self._reported.get(token, 0)) < REPORT_EVERY:
-                continue
             try:
-                tx_hash = await self.send(await self.mm.poke(token))
+                tokens.update(await self.mm.assets_of(pid))
             except Exception as e:
-                logger.error(f"Could not report that the price feed of {token} is down: {e!r}")
-                continue
-            self._reported[token] = now
-            logger.warning(f"The price feed of {token} is down; reported to the oracle: tx {tx_hash.to_0x_hex()}")
+                logger.warning(f"Could not read what position {pid} holds: {e!r}")
+        now = (await self.mm.w3.eth.get_block("latest"))["timestamp"]
+        done: set[str] = set()  # both versions of a token share a feed
+        for token in sorted(tokens):
+            # One token that cannot be read must not stop the reports for the others.
+            try:
+                feed = await self.mm.price_feed(token)
+                if feed is not None and feed.token not in done:
+                    done.add(feed.token)
+                    await self._check_feed(feed, now)
+            except Exception as e:
+                logger.warning(f"Could not check or report the price feed of {token}: {e!r}")
+
+    async def _check_feed(self, feed: PriceFeed, now: int) -> None:
+        token = feed.token
+        if not await self.mm.feed_is_down(feed, now):
+            if self._reported.pop(token, None) is not None:
+                logger.info(f"The price feed of {token} works again")
+            return
+        # Someone else's report counts as well, and so does ours that is not mined yet.
+        sent_at, sent = self._reported.get(token, (0, None))
+        if now - max(feed.last_report, sent_at) < REPORT_EVERY:
+            return
+        if sent is not None and await self._is_pending(sent):
+            # Another one would only queue behind it, and liquidations behind both.
+            logger.error(f"The report that the price feed of {token} is down is still not mined: "
+                         f"tx {sent.to_0x_hex()}")
+            return
+        tx_hash = await self.send(await self.mm.poke(token))
+        self._reported[token] = now, tx_hash
+        logger.warning(f"The price feed of {token} is down; reported to the oracle: tx {tx_hash.to_0x_hex()}")
+
+    async def _is_pending(self, tx_hash: HexBytes) -> bool:
+        try:
+            return (await self.mm.w3.eth.get_transaction(tx_hash)).get("blockNumber") is None
+        except TransactionNotFound:
+            return False  # dropped

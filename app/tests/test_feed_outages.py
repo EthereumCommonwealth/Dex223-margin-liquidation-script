@@ -4,7 +4,9 @@ back to no price when they stop. The service has to send them for as long as a f
 """
 import pytest
 
-from core.contracts import PriceFeed
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError, TransactionNotFound
+
+from core.contracts import MarginModuleClient, PriceFeed
 from services import feed_outages
 from services.feed_outages import REPORT_EVERY, FeedOutageReporter
 
@@ -24,12 +26,17 @@ class World:
         self.last = {"BASE": 0, "WETH": 0}
         self.sent: list[str] = []
         self.fails = False
-        self.mined = True
+        self.mined, self.dropped, self.old_oracle, self.unreadable = True, False, False, None
         world = self
 
         class Eth:
             async def get_block(self, _):
                 return {"timestamp": int(world.now)}
+
+            async def get_transaction(self, tx_hash):
+                if world.dropped:
+                    raise TransactionNotFound("gone")
+                return {"blockNumber": 1 if world.mined else None}
 
         self.w3 = type("W3", (), {"eth": Eth()})()
 
@@ -39,9 +46,14 @@ class World:
     async def assets_of(self, pid):
         return self.open[pid]
 
+    async def oracle_has_feeds(self):
+        return not self.old_oracle
+
     async def price_feed(self, token):
+        if token == self.unreadable:
+            raise RuntimeError("provider error")
         token = {"WETH223": "WETH"}.get(token, token)
-        return PriceFeed(token, "feed " + token, 3600, self.last[token]) if token in self.last else None
+        return PriceFeed(token, "feed " + token, 3600, 8, self.last[token]) if token in self.last else None
 
     async def feed_is_down(self, feed, now):
         return feed.token in self.down
@@ -107,10 +119,56 @@ async def test_a_report_that_is_not_mined_yet_is_not_repeated_at_once(world):
     await r.check()
     world.now += 60
     await r.check()
-    assert world.sent == ["WETH"]
     world.now += REPORT_EVERY
     await r.check()
+    assert world.sent == ["WETH"], "a second one would only queue behind it, and liquidations behind both"
+    world.dropped = True
+    await r.check()
     assert world.sent == ["WETH", "WETH"]
+
+
+async def test_a_token_that_cannot_be_read_does_not_stop_the_others(world):
+    world.down, world.unreadable = {"WETH"}, "BASE"
+    await reporter(world).check()
+    assert world.sent == ["WETH"]
+
+
+async def test_an_oracle_without_feeds_is_left_alone(world):
+    world.down, world.old_oracle = {"WETH"}, True
+    await reporter(world).check()
+    assert world.sent == []
+
+
+NOW = 1_000_000
+
+
+@pytest.mark.parametrize("answer, updated_at, down", [
+    (2000 * 10 ** 8, NOW, False),
+    (2000 * 10 ** 8, NOW - 3600, False),
+    (2000 * 10 ** 8, NOW - 3601, True),
+    (2000 * 10 ** 8, NOW + 1, True),      # the oracle refuses a time in the future
+    (2000 * 10 ** 8, 0, True),
+    (0, NOW, True),
+    (-1, NOW, True),
+    (10 ** 26, NOW, False),
+    (10 ** 26 + 1, NOW, True),            # above the oracle's largest price
+    (BadFunctionCallOutput("no code"), 0, True),
+    (ContractLogicError("execution reverted", data="0x"), 0, True),
+])
+async def test_down_means_what_the_oracle_means(answer, updated_at, down):
+    class Call:
+        async def call(self):
+            if isinstance(answer, Exception):
+                raise answer
+            return 1, answer, 0, updated_at, 1
+
+    class Eth:
+        def contract(self, address, abi):
+            return type("C", (), {"functions": type("F", (), {"latestRoundData": lambda self: Call()})()})()
+
+    mm = MarginModuleClient.__new__(MarginModuleClient)
+    mm.w3 = type("W3", (), {"eth": Eth()})()
+    assert await mm.feed_is_down(PriceFeed("t", "f", 3600, 8, 0), NOW) is down
 
 
 async def test_a_failed_report_is_retried_at_the_next_check(world):
