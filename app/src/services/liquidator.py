@@ -57,6 +57,10 @@ class PurchaseRefused(Exception):
     """The pool cannot take the sale and we may not buy right now: a limit, or a price we cannot confirm."""
 
 
+class LenderWindow(PurchaseRefused):
+    pass
+
+
 def freeze_age(subject: SubjectToLiquidation, now: int) -> int | None:
     return now - subject.frozen_ts if subject.frozen_ts else None
 
@@ -285,7 +289,7 @@ class LiquidatorService:
             self._liquidate_attempts.pop(position_id, None)
             logger.info(f"Liquidated position {position_id} in block {receipt['blockNumber']}")
         except PurchaseRefused as e:
-            # Nothing was sent, so this is no failed attempt. The position stays queued: giving it up would
+            # No purchase was sent, so this is no failed attempt. The position stays queued: giving it up would
             # leave it alone until our freeze lapses, an hour for what may be a moment's outage.
             self._refused_until[position_id] = time.time() + REFUSED_RETRY
             logger.warning(f"Not buying position {position_id}: {e}")
@@ -348,9 +352,9 @@ class LiquidatorService:
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
             try:
                 receipt = await self._buy_and_liquidate(position_id, now)
-            except PurchaseRefused:
+            except LenderWindow:
                 if "MM38" in str(sale_error):
-                    raise sale_error  # the lender-only window has its own, longer wait
+                    raise sale_error  # that has its own, longer wait
                 raise
             if receipt is None:
                 raise
@@ -391,7 +395,7 @@ class LiquidatorService:
                 await self._approve(token, cap)
                 # Mining the approvals can take minutes.
                 worth = await self._market_worth(quote, unit)
-                if cap > worth:
+                if quote.cost > worth:
                     raise PurchaseRefused(f"the market now pays {worth} of {base} for the holdings")
 
             # An amount above the holding buys all of it, so a deposit made meanwhile leaves no rest.
@@ -420,7 +424,7 @@ class LiquidatorService:
     async def _require_may_buy(self, position_id: int, quote: BuyQuote, now: int) -> None:
         base = quote.base_asset
         if quote.leaves_loss and not await self._may_realize_loss(position_id, now):
-            raise PurchaseRefused("lender-only window")
+            raise LenderWindow("lender-only window")
         doubt = await self.mm.feed_doubt(base, quote.assets)
         if doubt:
             # We would pay the feed's price, and the pool refusing it may be the pool being right.
@@ -496,14 +500,17 @@ class LiquidatorService:
 
             priority_fee = max_priority_fee + 2_000_000_000  # +2 gwei
             base_fee = hist["baseFeePerGas"][-1]
-            # Room for the base fee to double. One transaction stuck below it would hold up every later one
-            # of this wallet. Only the actual base fee is charged.
-            max_fee = 2 * base_fee + priority_fee
 
             # A fixed 50M limit exceeds the per-transaction cap (EIP-7825, 2**24) and makes the node
             # demand 50M * maxFeePerGas up front, so every freeze and liquidation was rejected.
             estimate = await call.estimate_gas({"from": self.from_address})
             gas = min(estimate * 13 // 10, self.MAX_TX_GAS)
+
+            # Room for the base fee to double: one transaction stuck below it would hold up every later one
+            # of this wallet. Only the actual base fee is charged, but the node wants the maximum in the
+            # wallet, so a wallet that has less gets less room.
+            balance = await self.w3.eth.get_balance(self.from_address)
+            max_fee = max(base_fee + priority_fee, min(2 * base_fee + priority_fee, balance // gas))
 
             tx = await call.build_transaction({
                 "from": self.from_address,

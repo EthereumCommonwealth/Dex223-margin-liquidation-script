@@ -3,7 +3,7 @@ import asyncio
 
 from loguru import logger
 from web3.exceptions import TransactionNotFound
-from web3.types import HexBytes
+from web3.types import BlockData, HexBytes
 
 from core.contracts import MarginModuleClient, PriceFeed
 from services.pools import PoolService
@@ -44,7 +44,7 @@ class FeedOutageReporter:
                 tokens.update(await self.mm.assets_of(pid))
             except Exception as e:
                 logger.warning(f"Could not read what position {pid} holds: {e!r}")
-        now = (await self.mm.w3.eth.get_block("latest"))["timestamp"]
+        block = await self.mm.w3.eth.get_block("latest")
         done: set[str] = set()  # both versions of a token share a feed
         for token in sorted(tokens):
             # One token that cannot be read must not stop the reports for the others.
@@ -52,13 +52,13 @@ class FeedOutageReporter:
                 feed = await self.mm.price_feed(token)
                 if feed is not None and feed.token not in done:
                     done.add(feed.token)
-                    await self._check_feed(feed, now)
+                    await self._check_feed(feed, block)
             except Exception as e:
                 logger.warning(f"Could not check or report the price feed of {token}: {e!r}")
 
-    async def _check_feed(self, feed: PriceFeed, now: int) -> None:
-        token = feed.token
-        if not await self.mm.feed_is_down(feed, now):
+    async def _check_feed(self, feed: PriceFeed, block: BlockData) -> None:
+        token, now = feed.token, block["timestamp"]
+        if not await self.mm.feed_is_down(feed, block):
             if self._reported.pop(token, None) is not None:
                 logger.info(f"The price feed of {token} works again")
             return

@@ -5,6 +5,7 @@ from loguru import logger
 from web3 import AsyncWeb3, Web3
 from web3.contract import AsyncContract
 from web3.exceptions import BadFunctionCallOutput, ContractLogicError
+from web3.types import BlockData
 
 from core.utils.w3 import ADDRESS_ZERO
 
@@ -257,18 +258,20 @@ class MarginModuleClient:
         incident = await oracle.functions.incidents(token).call()
         return PriceFeed(token, config[1], config[2], config[3], incident[1])
 
-    async def feed_is_down(self, feed: PriceFeed, now: int) -> bool:
+    async def feed_is_down(self, feed: PriceFeed, block: BlockData) -> bool:
         """As AnchoredOracle sees it (_feedPrice): no answer, or one that is not a usable price or not
         fresh. A wrong yes costs only gas, because poke() checks again."""
         contract = self.w3.eth.contract(address=feed.feed, abi=FEED_ABI)
         try:
-            _, answer, _, updated_at, _ = await contract.functions.latestRoundData().call()
+            _, answer, _, updated_at, _ = await contract.functions.latestRoundData().call(
+                block_identifier=block["number"])  # a newer answer would look dated in the future
         except BadFunctionCallOutput:
             return True
         except ContractLogicError as e:
             if not is_revert(e) and not any(m in str(e) for m in ("invalid opcode", "out of gas")):
                 raise
             return True
+        now = block["timestamp"]
         return (not 0 < answer <= MAX_PRICE * 10 ** feed.decimals
                 or not 0 < updated_at <= now or now - updated_at > feed.max_age)
 

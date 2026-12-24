@@ -31,7 +31,7 @@ class World:
 
         class Eth:
             async def get_block(self, _):
-                return {"timestamp": int(world.now)}
+                return {"number": 5, "timestamp": int(world.now)}
 
             async def get_transaction(self, tx_hash):
                 if world.dropped:
@@ -55,7 +55,7 @@ class World:
         token = {"WETH223": "WETH"}.get(token, token)
         return PriceFeed(token, "feed " + token, 3600, 8, self.last[token]) if token in self.last else None
 
-    async def feed_is_down(self, feed, now):
+    async def feed_is_down(self, feed, block):
         return feed.token in self.down
 
     async def poke(self, token):
@@ -157,7 +157,8 @@ NOW = 1_000_000
 ])
 async def test_down_means_what_the_oracle_means(answer, updated_at, down):
     class Call:
-        async def call(self):
+        async def call(self, block_identifier):
+            assert block_identifier == 5
             if isinstance(answer, Exception):
                 raise answer
             return 1, answer, 0, updated_at, 1
@@ -168,7 +169,7 @@ async def test_down_means_what_the_oracle_means(answer, updated_at, down):
 
     mm = MarginModuleClient.__new__(MarginModuleClient)
     mm.w3 = type("W3", (), {"eth": Eth()})()
-    assert await mm.feed_is_down(PriceFeed("t", "f", 3600, 8, 0), NOW) is down
+    assert await mm.feed_is_down(PriceFeed("t", "f", 3600, 8, 0), {"number": 5, "timestamp": NOW}) is down
 
 
 async def test_a_failed_report_is_retried_at_the_next_check(world):

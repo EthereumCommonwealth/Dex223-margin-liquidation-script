@@ -420,6 +420,20 @@ async def test_the_approval_never_exceeds_the_market_value(monkeypatch):
     assert sent[0] == ("approve", 1_010_380_000)  # 1,031 * 0.98, below the quote plus 2%
 
 
+async def test_a_small_market_dip_after_the_approvals_does_not_waste_them(monkeypatch):
+    svc, sent = build(monkeypatch, prices={WETH: [Decimal("0.98"), Decimal("0.979")]})
+    await svc.liquidate(7, BLOCK)
+    assert [name for name, _ in sent] == ["approve", "multicall"]
+
+
+async def test_a_price_outage_is_not_taken_for_the_lender_window(monkeypatch):
+    """The pool sale would leave the lender short (MM38), buying would not."""
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38")
+    del svc.market.prices[WETH]
+    await svc.liquidate(7, BLOCK)
+    assert 7 in svc.frozen_positions and svc._loss_window_until == {}
+
+
 async def test_a_refusal_inside_the_lender_window_waits_for_the_window(monkeypatch):
     svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", leaves_loss=True)
     await svc.liquidate(7, BLOCK)

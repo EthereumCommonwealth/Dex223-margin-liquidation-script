@@ -44,6 +44,7 @@ class _Eth:
     )})()
 
     def __init__(self):
+        self.balance = 10 ** 18
         self.mined = 0  # transactions the node has accepted
 
     async def get_transaction_count(self, addr, block):
@@ -59,6 +60,9 @@ class _Eth:
     @property
     def max_priority_fee(self):
         return self._value(1_000_000_000)
+
+    async def get_balance(self, addr):
+        return self.balance
 
     async def fee_history(self, n, block, pct):
         return {"baseFeePerGas": [1_000_000_000]}
@@ -85,6 +89,15 @@ async def test_gas_limit_is_the_estimate_plus_buffer_capped(estimate, expected):
     await svc._send_liquidate_tx(0)
     assert sent[0]["gas"] == expected
     assert sent[0]["gas"] <= 2 ** 24
+
+
+# base fee 1 gwei, priority fee 1 + 2 gwei
+@pytest.mark.parametrize("balance_gwei_per_gas, max_fee_gwei", [(100, 5), (4.5, 4.5), (1, 4)])
+async def test_fee_headroom_fits_the_balance(balance_gwei_per_gas, max_fee_gwei):
+    svc, sent = _service(100_000)
+    svc.w3.eth.balance = int(130_000 * balance_gwei_per_gas * 10 ** 9)
+    await svc._send_liquidate_tx(0)
+    assert sent[0]["maxFeePerGas"] == max_fee_gwei * 10 ** 9
 
 
 class _RevertingOnce(_Call):
