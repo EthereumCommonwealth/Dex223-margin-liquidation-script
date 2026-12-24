@@ -132,6 +132,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until, svc._sale_retry_at = {}, {}, {}, {}
     svc._busy, svc._buy_lock, svc._window_not_started = set(), asyncio.Lock(), set()
     svc._check_lock = asyncio.Lock()
+    svc._buys_begun = svc._buys_over = 0
     svc.frozen_positions, svc._refused_until = {7: 50}, {}
     svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
     svc.daily_limits = {BASE: Decimal(daily)}
@@ -524,40 +525,44 @@ async def test_a_provider_error_does_not_lose_the_sale_failure(monkeypatch, fail
 
 async def test_a_failed_window_read_does_not_stop_the_purchase(monkeypatch):
     svc, _ = build(monkeypatch, sale_error="execution reverted: MM38")
+    svc._sale_retry_at = {7: time.time() - 5}
+    seen, buy = [], svc._buy
 
     async def broken(_):
         raise Web3RPCError("rate limited")
 
-    svc.mm.underwater_since = broken
+    async def buying(*args):
+        seen.append(svc._sale_retry_at[7] > time.time() + 3600)
+        return await buy(*args)
+
+    svc.mm.underwater_since, svc._buy = broken, buying
     await svc.liquidate(7, BLOCK)
-    assert Repo.liquidated == [7]
+    assert Repo.liquidated == [7] and svc._buys_begun == svc._buys_over == 1
+    assert seen == [True], "an expired entry must not stand in for the new failure"
 
 
 async def test_an_old_block_does_not_hide_that_the_freeze_lapsed(monkeypatch):
     svc, sent = build(monkeypatch, sale_error=None)
-    svc.w3.eth.now = 4000
-    froze = []
-
-    async def freeze(pid, block):
-        froze.append(pid)
-
-    svc._freeze = freeze
-    await svc.liquidate(7, BLOCK)
-    assert froze == [7] and sent == [] and Repo.liquidated == []
+    svc.w3.eth.now = 3602
+    await svc.liquidate(7, {"number": 51, "timestamp": 3590})
+    assert [name for name, _ in sent] == ["liquidate"] and Repo.liquidated == []
+    assert svc.frozen_positions == {7: 52}, "frozen again, by the real _freeze"
 
 
-@pytest.mark.parametrize("frozen_id, closed", [(7, False), (8, True)])
-async def test_a_freeze_is_not_recorded_as_a_liquidation(monkeypatch, frozen_id, closed):
+@pytest.mark.parametrize("frozen_id, emitter, closed", [
+    (7, settings.MARGIN_MODULE_ADDRESS, False), (8, settings.MARGIN_MODULE_ADDRESS, True), (7, WETH, True)])
+async def test_a_freeze_is_not_recorded_as_a_liquidation(monkeypatch, frozen_id, emitter, closed):
     log = {
-        "address": settings.MARGIN_MODULE_ADDRESS, "blockNumber": 52, "logIndex": 0, "transactionIndex": 0,
+        "address": emitter, "blockNumber": 52, "logIndex": 0, "transactionIndex": 0,
         "blockHash": b"\0" * 32, "transactionHash": b"\0" * 32, "data": HexBytes((100).to_bytes(32, "big")),
         "topics": [AsyncWeb3.keccak(text="PositionFrozen(uint256,address,uint256)"),
                    HexBytes(frozen_id.to_bytes(32, "big")), HexBytes(int(US, 16).to_bytes(32, "big"))],
     }
     svc, _ = build(monkeypatch, sale_error=None, logs=[log])
+    svc._liquidate_attempts = {7: 2}
     await svc.liquidate(7, BLOCK)
     assert Repo.liquidated == ([7] if closed else [])
-    assert svc.frozen_positions == ({} if closed else {7: 52})
+    assert svc.frozen_positions == ({} if closed else {7: 52}) and svc._liquidate_attempts == {}
 
 
 async def test_a_purchase_does_not_wait_for_the_checks(monkeypatch):
@@ -567,7 +572,7 @@ async def test_a_purchase_does_not_wait_for_the_checks(monkeypatch):
     assert Repo.liquidated == [7]
 
 
-@pytest.mark.parametrize("starts", ["before the check", "during the check"])
+@pytest.mark.parametrize("starts", ["before the check", "during the check", "and ends during it"])
 async def test_no_freeze_while_a_purchase_is_under_way(monkeypatch, starts):
     """Its money still shows in the wallet, so a freeze that relies on it could be paid for nothing."""
     svc, _ = build(monkeypatch)
@@ -578,13 +583,14 @@ async def test_no_freeze_while_a_purchase_is_under_way(monkeypatch, starts):
         froze.append(pid)
 
     async def purchase_starts(token):
-        if not svc._buy_lock.locked():
-            await svc._buy_lock.acquire()
+        if svc._buys_begun == 0:
+            svc._buys_begun = 1
+            svc._buys_over = int(starts == "and ends during it")
         return await usd(token)
 
     svc._freeze = freeze
     if starts == "before the check":
-        await svc._buy_lock.acquire()
+        svc._buys_begun = 1
     else:
         svc.market.usd = purchase_starts
     lapsed = {"number": 400, "timestamp": 4000}
@@ -592,7 +598,7 @@ async def test_no_freeze_while_a_purchase_is_under_way(monkeypatch, starts):
     assert froze == [] and svc.frozen_positions == {7: 50} and 7 in svc._sale_retry_at
     assert svc._refused_until == {}, "the next block looks again"
 
-    svc._buy_lock.release()
+    svc._buys_over = svc._buys_begun
     svc.market.usd = usd
     await svc.liquidate(7, lapsed)
     assert froze == [7]

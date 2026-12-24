@@ -134,6 +134,7 @@ class LiquidatorService:
         self._refused_until: dict[int, float] = {}  # positionId -> when to look at a refused purchase again
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
         self._buy_lock = asyncio.Lock()
+        self._buys_begun = self._buys_over = 0  # begun includes those waiting for the lock
         # Positions we only look at take turns too, or many would flood the price source. Not with the lock
         # above: a purchase must not wait for them.
         self._check_lock = asyncio.Lock()
@@ -298,7 +299,7 @@ class LiquidatorService:
                     logger.warning(f"Our freeze on position {position_id} has lapsed; renewing it")
                     self.frozen_positions.pop(position_id, None)
                     self._liquidate_attempts.pop(position_id, None)
-                    await self._freeze(position_id, block)
+                    await self._freeze(position_id, {**block, "timestamp": now})
                 # else: too close to call; still queued, so the next block decides
                 return
 
@@ -306,6 +307,7 @@ class LiquidatorService:
             if self.mm.only_froze(position_id, receipt):
                 logger.warning(f"Position {position_id} was only frozen again; completing it next")
                 self.frozen_positions[position_id] = receipt["blockNumber"]
+                self._liquidate_attempts.pop(position_id, None)
                 return
 
             # only now is the position genuinely liquidated
@@ -367,11 +369,12 @@ class LiquidatorService:
                 async with self._check_lock:
                     # What is left to spend is only known once a purchase is over, and until then it should
                     # not have to share the price source.
-                    if self._buy_lock.locked():
+                    begun = self._buys_begun
+                    if begun != self._buys_over:
                         return False
                     if await self._offer(position_id, now) is None:
                         raise PurchaseRefused("nothing we buy")
-                    if self._buy_lock.locked():
+                    if begun != self._buys_begun:
                         return False
         self._sale_retry_at.pop(position_id, None)
         return True
@@ -413,7 +416,8 @@ class LiquidatorService:
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
             if short:
                 # Before buying, so that no failure there can lose it.
-                self._sale_retry_at.setdefault(position_id, time.time() + DAY)
+                if self._sale_retry_at.get(position_id, 0) <= time.time():
+                    self._sale_retry_at[position_id] = time.time() + DAY
                 try:
                     self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
                 except Exception as e:  # only refines the time, so no reason not to buy
@@ -433,14 +437,17 @@ class LiquidatorService:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
         reward in between. None when there is nothing we ever buy, PurchaseRefused when not now."""
         approvals: list[HexBytes] = []
-        async with self._buy_lock:
-            try:
+        self._buys_begun += 1
+        try:
+            async with self._buy_lock:
                 now = await self._require_live_freeze(position_id)
                 return await self._buy(position_id, now, approvals)
-            except (PurchaseRefused, NotEnoughEth) as e:
-                if approvals:
-                    raise RefusedAfterApproval(f"after an approval: {e}") from e
-                raise
+        except (PurchaseRefused, NotEnoughEth) as e:
+            if approvals:
+                raise RefusedAfterApproval(f"after an approval: {e}") from e
+            raise
+        finally:
+            self._buys_over += 1
 
     async def _chain_time(self) -> int:
         return (await self.w3.eth.get_block("latest"))["timestamp"]

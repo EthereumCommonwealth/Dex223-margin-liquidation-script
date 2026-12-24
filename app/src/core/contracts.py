@@ -5,8 +5,8 @@ from loguru import logger
 from web3 import AsyncWeb3, Web3
 from web3.contract import AsyncContract
 from web3.exceptions import BadFunctionCallOutput, ContractLogicError
-from web3.types import BlockData
 from web3.logs import DISCARD
+from web3.types import BlockData
 
 from core.utils.w3 import ADDRESS_ZERO
 
@@ -195,7 +195,8 @@ class MarginModuleClient:
     def only_froze(self, position_id: int, receipt) -> bool:
         """A liquidate() that met a lapsed freeze: it succeeds, but places a new freeze and closes nothing."""
         logs = self.contract.events.PositionFrozen().process_receipt(receipt, errors=DISCARD)
-        return any(log["args"]["positionId"] == position_id for log in logs)
+        return any(log["address"] == self.contract.address and log["args"]["positionId"] == position_id
+                   for log in logs)
 
     async def buy_quote(self, position_id: int) -> BuyQuote:
         functions = self.contract.functions
