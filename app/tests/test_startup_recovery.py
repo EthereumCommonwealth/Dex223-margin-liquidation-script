@@ -38,7 +38,8 @@ class FakeMM:
 class FakeLiquidator:
     def __init__(self):
         self.frozen_positions = {}
-        self.liquidate_address = US
+        self.from_address = US
+        self.liquidate_address = "0x" + "77" * 20  # rewards may go elsewhere
         self.freeze_now_calls = []
 
     async def freeze_now(self, pid):

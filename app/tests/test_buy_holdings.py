@@ -1,0 +1,295 @@
+"""
+When the Dex223 pool cannot take a liquidation's sale, the service may buy the holdings itself
+(liquidateBuy), within the operator's limits. It spends the operator's money, so what it must not do
+matters as much as what it does.
+"""
+import os
+
+os.environ.setdefault("HTTP_RPC_URL", "http://localhost:8545")
+os.environ.setdefault(
+    "PRIVATE_KEY", "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+)
+os.environ.setdefault("MARGIN_MODULE_ADDRESS", "0x5D63230470AB553195dfaf794de3e94C69d150f9")
+os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@localhost/db")
+
+import asyncio  # noqa: E402
+import time  # noqa: E402
+from decimal import Decimal  # noqa: E402
+
+import pytest  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+from web3 import AsyncWeb3  # noqa: E402
+from web3.exceptions import ContractLogicError  # noqa: E402
+
+from config import Settings, settings  # noqa: E402
+from core.contracts import BuyQuote, MarginModuleClient  # noqa: E402
+from core.utils.w3 import load_abi  # noqa: E402
+from services import liquidator as liq_mod  # noqa: E402
+from services.liquidator import (  # noqa: E402
+    LENDER_WINDOW, MAX_FREEZE_DURATION, MAX_UINT256, LiquidatorService, SubjectToLiquidation,
+)
+
+US = "0x0000000000000000000000000000000000000009"
+RECEIVER = "0x0000000000000000000000000000000000000077"
+BASE = "0xFC86A38E97F63852B49b61d44Eee4f937251ae1A"
+WETH = "0xb16F35c0Ae2912430DAc15764477E179D9B9EbEa"
+BLOCK = {"number": 51, "timestamp": 100}
+FROZEN = SubjectToLiquidation(status=True, liquidator=US, frozen_ts=1, predict_timestamp=None)
+
+
+class Hash(bytes):
+    def to_0x_hex(self):
+        return "0x" + self.hex()
+
+
+class View:
+    def __init__(self, value):
+        self.value = value
+
+    async def call(self):
+        return self.value
+
+
+class Token:
+    address = BASE
+
+    def __init__(self, balance, allowance):
+        self.balance, self.allowed = balance, allowance
+        self.functions = self
+
+    def decimals(self):
+        return View(6)
+
+    def balanceOf(self, _):
+        return View(self.balance)
+
+    def allowance(self, *_):
+        return View(self.allowed)
+
+    def approve(self, spender, amount):
+        return "approve", amount
+
+
+class Repo:
+    liquidated: list = []
+
+    def __init__(self, session_factory=None):
+        pass
+
+    async def set_liquidated(self, pid):
+        Repo.liquidated.append(pid)
+
+    async def set_predict_timestamp(self, position_id, ts=None):
+        raise AssertionError("the stored prediction must not be touched")
+
+
+def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", cost=1_000_000_000,
+          balance=10_000_000_000, allowance=0, under_water=False, since=0, buy_error=None,
+          subject=FROZEN, assets=(WETH,), status=1):
+    monkeypatch.setattr(liq_mod, "PositionRepository", Repo)
+    Repo.liquidated = []
+    svc = LiquidatorService.__new__(LiquidatorService)
+    svc.sf = None
+    svc.from_address, svc.liquidate_address = US, RECEIVER
+    svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until = {}, {}, {}
+    svc._busy, svc._buy_lock = set(), asyncio.Lock()
+    svc.frozen_positions = {7: 50}
+    svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
+
+    mm = MarginModuleClient(
+        AsyncWeb3(), settings.MARGIN_MODULE_ADDRESS, load_abi(settings.ABI_PATH / "margin_module.json")
+    )
+
+    async def read(pid):
+        return subject
+
+    async def quote(pid):
+        return BuyQuote(BASE, list(assets), cost, under_water)
+
+    async def underwater(pid):
+        return since
+
+    mm.subject_to_liquidation, mm.buy_quote, mm.underwater_since = read, quote, underwater
+    token = Token(balance, allowance)
+    mm.erc20 = lambda address: token
+    svc.mm = mm
+
+    sent = []
+
+    async def send(call):
+        if isinstance(call, tuple):
+            sent.append(call)
+        elif call.fn_name == "liquidate":
+            if sale_error:
+                raise ContractLogicError(sale_error)
+            sent.append(("liquidate", call.args))
+        else:
+            if buy_error:
+                raise ContractLogicError(buy_error)
+            sent.append((call.fn_name, [mm.contract.decode_function_input(c) for c in call.args[0]]))
+        return Hash(b"\x11" * 32)
+
+    class Eth:
+        async def wait_for_transaction_receipt(self, tx_hash, timeout):
+            return {"status": status, "blockNumber": 52}
+
+    svc._send = send
+    svc.w3 = type("W3", (), {"eth": Eth()})()
+    return svc, sent
+
+
+async def test_a_working_pool_is_used_even_when_buying_is_on(monkeypatch):
+    svc, sent = build(monkeypatch, sale_error=None)
+    await svc.liquidate(7, BLOCK)
+    assert sent == [("liquidate", (7, RECEIVER))]
+    assert Repo.liquidated == [7]
+
+
+async def test_buys_everything_and_closes_in_one_transaction(monkeypatch):
+    svc, sent = build(monkeypatch, assets=(WETH, RECEIVER))
+    await svc.liquidate(7, BLOCK)
+
+    assert sent[0] == ("approve", 1_020_000_000)  # the quote plus 2%
+    name, calls = sent[1]
+    assert (name, len(sent)) == ("multicall", 2)
+    assert [(f.fn_name, args) for f, args in calls] == [
+        ("liquidateBuy", {"positionId": 7, "asset": WETH, "amount": MAX_UINT256}),
+        ("liquidateBuy", {"positionId": 7, "asset": RECEIVER, "amount": MAX_UINT256}),
+        ("liquidate", {"positionId": 7, "receiver": RECEIVER}),
+    ]
+    assert Repo.liquidated == [7]
+    assert 7 not in svc.frozen_positions
+
+
+@pytest.mark.parametrize("case", [
+    {"limit": None},                               # not switched on
+    {"limit": "999.999999"},                       # above the limit
+    {"balance": 999_999_999},                      # wallet too small
+    {"assets": ()},                                # nothing to buy
+    {"sale_error": "execution reverted: MM23"},    # recovered: not a sale problem
+    {"sale_error": "execution reverted: MM38", "under_water": True},  # lender-only window
+])
+async def test_spends_nothing_when_it_may_not_buy(monkeypatch, case):
+    svc, sent = build(monkeypatch, **case)
+    await svc.liquidate(7, BLOCK)
+    assert sent == []
+    assert Repo.liquidated == []
+
+
+async def test_does_not_buy_in_an_unlisted_base_asset(monkeypatch):
+    svc, sent = build(monkeypatch)
+    svc.buy_limits = {WETH: Decimal(5)}
+    await svc.liquidate(7, BLOCK)
+    assert sent == []
+
+
+async def test_the_approval_never_exceeds_the_limit(monkeypatch):
+    svc, sent = build(monkeypatch, limit="1005")
+    await svc.liquidate(7, BLOCK)
+    assert sent[0] == ("approve", 1_005_000_000)
+
+
+@pytest.mark.parametrize("allowance, approvals", [
+    (1_000_000_000, []),                                                    # enough
+    (5, [("approve", 0), ("approve", 1_020_000_000)]),                      # USDT needs the reset
+    (MAX_UINT256, [("approve", 0), ("approve", 1_020_000_000)]),            # would not cap the price
+])
+async def test_standing_allowances(monkeypatch, allowance, approvals):
+    svc, sent = build(monkeypatch, allowance=allowance)
+    await svc.liquidate(7, BLOCK)
+    assert sent[:-1] == approvals
+    assert sent[-1][0] == "multicall"
+
+
+async def test_a_failed_purchase_is_retried_and_not_recorded(monkeypatch):
+    svc, _ = build(monkeypatch, buy_error="execution reverted: MM34")
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == []
+    assert 7 in svc.frozen_positions
+    assert svc._liquidate_attempts[7] == 1
+
+
+async def test_a_reverted_transaction_is_not_recorded(monkeypatch):
+    svc, _ = build(monkeypatch, allowance=1_000_000_000, status=0)
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == []
+    assert 7 in svc.frozen_positions
+
+
+async def test_purchases_run_one_at_a_time(monkeypatch):
+    svc, _ = build(monkeypatch)
+    svc.frozen_positions = {7: 50, 8: 50}
+    running, most = 0, 0
+    quote = svc.mm.buy_quote
+
+    async def slow_quote(pid):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return await quote(pid)
+
+    svc.mm.buy_quote = slow_quote
+    await asyncio.gather(svc.liquidate(7, BLOCK), svc.liquidate(8, BLOCK))
+    assert most == 1
+    assert sorted(Repo.liquidated) == [7, 8]
+
+
+async def test_no_price_keeps_the_freeze_queued(monkeypatch):
+    svc, sent = build(monkeypatch, subject=SubjectToLiquidation(
+        status=False, liquidator=None, frozen_ts=None, predict_timestamp=None, price_unavailable=True))
+    await svc.liquidate(7, BLOCK)
+    assert sent == [] and 7 in svc.frozen_positions and not svc._liquidate_attempts
+    svc.frozen_positions = {}
+    await svc.frozen(7, BLOCK)  # Repo raises if the stored prediction is overwritten
+    assert sent == []
+
+
+async def test_lender_window_ends_when_the_module_says(monkeypatch):
+    now = int(time.time())
+    subject = SubjectToLiquidation(
+        status=True, liquidator=US, frozen_ts=now - 100, predict_timestamp=None)
+    block = {"number": 51, "timestamp": now}
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit=None,
+                   since=now - 7200, subject=subject)
+    await svc.liquidate(7, block)
+    assert svc._loss_window_until[7] == now - 7200 + LENDER_WINDOW
+
+    # Not recorded yet: only our next freeze can start the clock.
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit=None, since=0, subject=subject)
+    await svc.liquidate(7, block)
+    assert svc._loss_window_until[7] == now - 100 + MAX_FREEZE_DURATION
+
+
+async def test_quote_matches_the_modules_price():
+    """97% of the holdings' value, plus one unit per purchase; the base asset itself is not bought."""
+    mm = MarginModuleClient(
+        AsyncWeb3(), settings.MARGIN_MODULE_ADDRESS, load_abi(settings.ABI_PATH / "margin_module.json"))
+    functions = type("F", (), {
+        "getPositionAssets": lambda self, _: View([BASE, WETH, RECEIVER]),
+        "getPositionBalances": lambda self, _: View([100, 5, 0]),
+        "getPositionStatus": lambda self, _: View([1_200, 1_100]),
+    })()
+    mm.contract = type("C", (), {"functions": functions})()
+    assert await mm.buy_quote(1) == BuyQuote(BASE, [WETH], 971, True)
+
+
+def _settings(value):
+    return Settings(_env_file=None, LIQUIDATION_BUY_LIMITS=value)
+
+
+def test_limits_are_read_from_the_environment():
+    assert _settings("").LIQUIDATION_BUY_LIMITS == {}
+    parsed = _settings(f"{BASE.lower()}=5000, {WETH}=1.5").LIQUIDATION_BUY_LIMITS
+    assert parsed == {BASE: Decimal(5000), WETH: Decimal("1.5")}
+
+
+@pytest.mark.parametrize("value", [
+    BASE, f"{BASE}=", f"{BASE}=0", f"{BASE}=-1", f"{BASE}=nan", f"{BASE}=inf", "0x12=5", f"{BASE}=1,{BASE}=2",
+])
+def test_a_bad_limit_stops_the_service_without_printing_settings(value):
+    with pytest.raises(ValidationError) as error:
+        _settings(value)
+    assert settings.PRIVATE_KEY not in str(error.value)
+    assert "input_value" not in str(error.value)

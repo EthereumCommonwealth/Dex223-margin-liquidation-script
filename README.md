@@ -25,13 +25,37 @@ POSTGRES_DB=<DB_NAME>
 PRIVATE_KEY=<PRIVET_KEY_YOU_WALLET_ADDRESS>
 MARGIN_MODULE_ADDRESS=<MARGIN_MODULE_ADDRESS>
 HTTP_RPC_URL=<RPC_URL>
+# Optional
+SWEEP_EVERY_BLOCKS=5
+LIQUIDATION_BUY_LIMITS=
 ```
+`SWEEP_EVERY_BLOCKS`: check every open position each this many blocks (0 disables). Prices also move with no
+pool event, so this is what notices a Chainlink update. One RPC call per open position.
+
+`LIQUIDATION_BUY_LIMITS`: see "Buying the holdings" below. Empty means the service never buys.
 
 ### 1.3. Build docker image and run the container
 ```bash
 docker compose -f docker-compose.yml --build up -d
 ```
 
+
+### Buying the holdings
+A liquidation sells the position's holdings into the Dex223 pool, for at least 95% of the oracle's price. When the
+pool is too shallow or its price is off, that sale reverts and the loan stays open. The margin module with
+`liquidateBuy` then lets the liquidator buy the holdings itself at 97% of the liquidation price.
+
+The service does this only for base assets listed in `LIQUIDATION_BUY_LIMITS`, as
+`<base asset address>=<whole tokens>`, comma separated:
+```env
+LIQUIDATION_BUY_LIMITS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=5000
+```
+- The number is the most it pays for one position. The wallet's balance limits the total.
+- The wallet must hold that base asset, plus ETH for gas. The asset must support `approve` and `transferFrom`.
+- The purchase and the closing `liquidate` go in one transaction. It approves the module for the quoted price plus
+  2%, never more than the limit.
+- **The bought tokens stay in the wallet and are not sold.** Their price can fall until you sell them.
+- It buys a whole position or nothing.
 
 ## 2. Help commands
 Check logs

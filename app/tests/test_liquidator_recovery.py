@@ -73,10 +73,14 @@ def build(monkeypatch, eth, subject, send_raises=None):
     svc._liquidate_attempts = {}
     svc._busy = set()
     svc._loss_window_until = {}
+    svc.buy_limits = {}
 
     class FakeMM:
         async def subject_to_liquidation(self, pid):
             return subject
+
+        async def underwater_since(self, pid):
+            return None
 
     svc.mm = FakeMM()
 

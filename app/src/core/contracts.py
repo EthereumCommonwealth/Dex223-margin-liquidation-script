@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from loguru import logger
 from web3 import AsyncWeb3, Web3
 from web3.contract import AsyncContract
-from web3.exceptions import ContractLogicError
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 from core.utils.w3 import ADDRESS_ZERO
 
@@ -23,6 +23,31 @@ FACTORY_GET_POOL_ABI = [
     }
 ]
 
+ERC20_ABI = [
+    {"type": "function", "name": name, "stateMutability": mutability,
+     "inputs": [{"name": f"a{i}", "type": t} for i, t in enumerate(inputs)],
+     "outputs": [{"name": "", "type": output}]}
+    for name, mutability, inputs, output in (
+        ("decimals", "view", [], "uint8"),
+        ("balanceOf", "view", ["address"], "uint256"),
+        ("allowance", "view", ["address", "address"], "uint256"),
+        ("approve", "nonpayable", ["address", "uint256"], "bool"),
+    )
+]
+
+# Dex223MarginModule.LIQUIDATION_BUY_BPS (private there): liquidateBuy() charges this share of the
+# liquidation price.
+LIQUIDATION_BUY_BPS = 9700
+
+
+@dataclass
+class BuyQuote:
+    """What liquidateBuy() would charge for everything a position holds besides the base asset."""
+    base_asset: str
+    assets: list[str]
+    cost: int
+    under_water: bool
+
 
 @dataclass
 class SubjectToLiquidationDTO:
@@ -31,6 +56,9 @@ class SubjectToLiquidationDTO:
     frozen_ts: int | None
     predict_timestamp: int | None
     liquidated: bool
+    # The module could not value the position, usually because the oracle has no price right now.
+    # The other fields then say nothing.
+    price_unavailable: bool = False
 
 
 class MarginModuleClient:
@@ -86,7 +114,7 @@ class MarginModuleClient:
             )
         except ContractLogicError as e:
             logger.error(f"subjectToLiquidationExtended reverted for {position_id}: {e}")
-            return SubjectToLiquidationDTO(False, None, None, None, False)
+            return SubjectToLiquidationDTO(False, None, None, None, False, price_unavailable=True)
         return SubjectToLiquidationDTO(
             status=status,
             frozen_ts=frozen_ts,
@@ -94,6 +122,27 @@ class MarginModuleClient:
             liquidated=liquidated,
             predict_timestamp=predict_timestamp if predict_timestamp != 0 else None,
         )
+
+    async def underwater_since(self, position_id: int) -> int | None:
+        """When the module first recorded the position worth less than its debt (0: not recorded).
+        None when the module has no such getter."""
+        try:
+            return await self.contract.functions.positionUnderwaterSince(position_id).call()
+        except (BadFunctionCallOutput, ContractLogicError):
+            return None
+
+    async def buy_quote(self, position_id: int) -> BuyQuote:
+        functions = self.contract.functions
+        assets = await functions.getPositionAssets(position_id).call()
+        balances = await functions.getPositionBalances(position_id).call()
+        debt, value = await functions.getPositionStatus(position_id).call()
+        held = [a for a, b in zip(assets[1:], balances[1:]) if b > 0]  # [0] is the base asset
+        # The module rounds each purchase up by one unit.
+        cost = (value - balances[0]) * LIQUIDATION_BUY_BPS // 10_000 + len(held)
+        return BuyQuote(assets[0], held, cost, value < debt)
+
+    def erc20(self, address: str) -> AsyncContract:
+        return self.w3.eth.contract(address=Web3.to_checksum_address(address), abi=ERC20_ABI)
 
     async def position_index(self) -> int:
         return await self.contract.functions.positionIndex().call()
