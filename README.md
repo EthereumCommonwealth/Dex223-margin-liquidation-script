@@ -56,6 +56,9 @@ LIQUIDATION_BUY_LIMITS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=5000
   2%, never more than the limit.
 - **The bought tokens stay in the wallet and are not sold.** Their price can fall until you sell them.
 - It buys a whole position or nothing.
+- It does not buy while the oracle reports the price feed as down, or in disagreement with its second source. A token
+  with no second source gets no such check: if its feed is wrong, the service pays the wrong price. Set limits
+  accordingly.
 
 ## 2. Help commands
 Check logs

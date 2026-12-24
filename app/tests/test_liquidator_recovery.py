@@ -73,6 +73,7 @@ def build(monkeypatch, eth, subject, send_raises=None):
     svc._liquidate_attempts = {}
     svc._busy = set()
     svc._loss_window_until = {}
+    svc._window_not_started = set()
     svc.buy_limits = {}
 
     class FakeMM:

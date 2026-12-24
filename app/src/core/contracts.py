@@ -35,6 +35,15 @@ ERC20_ABI = [
     )
 ]
 
+# AnchoredOracle.status(buy, sell), whether the price sources agree, and the answers that leave the feed
+# itself in doubt. PoolDown and PoolDisagrees are not among them: that is when buying is needed.
+ORACLE_STATUS_ABI = [
+    {"type": "function", "name": "status", "stateMutability": "view",
+     "inputs": [{"name": "buy", "type": "address"}, {"name": "sell", "type": "address"}],
+     "outputs": [{"name": "", "type": "uint8"}]}
+]
+FEED_IN_DOUBT = {1: "NoFeed", 2: "FeedDown", 3: "SecondDown", 4: "SecondDisagrees"}
+
 # Dex223MarginModule.LIQUIDATION_BUY_BPS (private there): liquidateBuy() charges this share of the
 # liquidation price.
 LIQUIDATION_BUY_BPS = 9700
@@ -46,7 +55,9 @@ class BuyQuote:
     base_asset: str
     assets: list[str]
     cost: int
-    under_water: bool
+    # The holdings are worth less than the debt, or would be after a purchase at this price. Only the
+    # lender or its keeper may do that during the lender-only window.
+    leaves_loss: bool
 
 
 @dataclass
@@ -139,7 +150,31 @@ class MarginModuleClient:
         held = [a for a, b in zip(assets[1:], balances[1:]) if b > 0]  # [0] is the base asset
         # The module rounds each purchase up by one unit.
         cost = (value - balances[0]) * LIQUIDATION_BUY_BPS // 10_000 + len(held)
-        return BuyQuote(assets[0], held, cost, value < debt)
+        return BuyQuote(assets[0], held, cost, value < debt or balances[0] + cost < debt)
+
+    async def under_water(self, position_id: int) -> bool:
+        debt, value = await self.contract.functions.getPositionStatus(position_id).call()
+        return value < debt
+
+    async def is_loss_liquidator(self, position_id: int, who: str) -> bool:
+        """The lender or its keeper, whom the lender-only window does not bind."""
+        order_id = (await self.contract.functions.positions(position_id).call())[0]
+        owner = (await self.contract.functions.orders(order_id).call())[0]
+        return who in (owner, await self.contract.functions.orderLiquidationKeeper(order_id).call())
+
+    async def feed_doubt(self, base_asset: str, assets: list[str]) -> str | None:
+        """Why the oracle's own checks do not back its feeds for these assets, or None."""
+        oracle = self.w3.eth.contract(
+            address=await self.contract.functions.priceOracle().call(), abi=ORACLE_STATUS_ABI
+        )
+        for asset in assets:
+            status = await oracle.functions.status(base_asset, asset).call()
+            if status in FEED_IN_DOUBT:
+                return f"{FEED_IN_DOUBT[status]} for {asset}"
+        return None
+
+    async def erc223_deposit(self, who: str, asset: str) -> int:
+        return await self.contract.functions.erc223deposit(who, asset).call()
 
     def erc20(self, address: str) -> AsyncContract:
         return self.w3.eth.contract(address=Web3.to_checksum_address(address), abi=ERC20_ABI)

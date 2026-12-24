@@ -41,6 +41,13 @@ NOT_A_SALE_PROBLEM = ("MM22", "MM23", "MM24")
 MAX_UINT256 = 2 ** 256 - 1
 
 
+def is_revert(error: ContractLogicError) -> bool:
+    """The contract refused. web3 raises the same type for some provider errors (rate limits, for
+    example), which must not make the service spend its own money."""
+    return (isinstance(error.data, str) and error.data.startswith("0x")
+            or error.message == "execution reverted")
+
+
 def freeze_age(subject: SubjectToLiquidation, now: int) -> int | None:
     return now - subject.frozen_ts if subject.frozen_ts else None
 
@@ -91,6 +98,9 @@ class LiquidatorService:
         # positionId -> unix time: completion reverted MM38 (lender-only window), so freezing it again
         # before then only burns gas.
         self._loss_window_until: dict[int, int] = {}
+        # Of those, the ones whose lender-only window the module has not started: it starts with the
+        # first freeze that finds the position under water.
+        self._window_not_started: set[int] = set()
         # base asset -> most this wallet pays for one position's holdings, in whole tokens
         self.buy_limits = settings.LIQUIDATION_BUY_LIMITS
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
@@ -112,7 +122,8 @@ class LiquidatorService:
         if (position_id in self._busy or position_id in self._freeze_txs
                 or position_id in self.frozen_positions):
             return
-        if self._in_loss_window(position_id):
+        if self._in_loss_window(position_id) and not (
+                position_id in self._window_not_started and await self.mm.under_water(position_id)):
             logger.debug(f"Position {position_id} is in the lender-only window; not freezing")
             return
         self._busy.add(position_id)
@@ -251,7 +262,7 @@ class LiquidatorService:
                 # else: too close to call; still queued, so the next block decides
                 return
 
-            receipt = await self._complete(position_id)
+            receipt = await self._complete(position_id, block["timestamp"])
 
             # only now is the position genuinely liquidated
             await PositionRepository(session_factory=self.sf).set_liquidated(position_id)
@@ -263,7 +274,7 @@ class LiquidatorService:
                 # The sale would leave the lender short, and for LENDER_WINDOW after the module first
                 # recorded that, only the lender or its keeper may do it. Retrying, or re-freezing
                 # every hour, cannot succeed before then.
-                until = await self._loss_window_end(position_id, subject)
+                until = await self._loss_window_end(position_id)
                 self._loss_window_until[position_id] = until
                 self.frozen_positions.pop(position_id, None)
                 self._liquidate_attempts.pop(position_id, None)
@@ -290,7 +301,7 @@ class LiquidatorService:
                     f"(attempt {attempts}/{self.MAX_LIQUIDATE_ATTEMPTS}): {e}"
                 )
 
-    async def _loss_window_end(self, position_id: int, subject: SubjectToLiquidation) -> int:
+    async def _loss_window_end(self, position_id: int) -> int:
         now = int(time.time())
         since = await self.mm.underwater_since(position_id)
         if since is None:
@@ -298,39 +309,52 @@ class LiquidatorService:
         if since > 0:
             end = since + LENDER_WINDOW
         else:
-            # Not recorded: the position was above its debt when we froze it. The reverted completion
-            # recorded nothing either, so the clock starts only with the next freeze that finds it
-            # under water. That is possible once ours lapses.
-            end = (subject.frozen_ts or now) + MAX_FREEZE_DURATION
+            # Not recorded: the position was above its debt when we froze it, and the reverted
+            # completion recorded nothing. frozen() goes ahead early if it goes under water.
+            self._window_not_started.add(position_id)
+            return now + LENDER_WINDOW
+        self._window_not_started.discard(position_id)
         return max(end, now + FREEZE_LAPSE_MARGIN)
 
-    async def _complete(self, position_id: int) -> TxReceipt:
+    async def _complete(self, position_id: int, now: int) -> TxReceipt:
         """Close a position we froze: sell its holdings into the Dex223 pool or, when that cannot be
         done and the operator allows it, buy them from the position ourselves."""
         try:
             tx_hash = await self._send_liquidate_tx(position_id)
         except ContractLogicError as sale_error:
-            if not self.buy_limits or any(code in str(sale_error) for code in NOT_A_SALE_PROBLEM):
+            if (not self.buy_limits or not is_revert(sale_error)
+                    or any(code in str(sale_error) for code in NOT_A_SALE_PROBLEM)):
                 raise
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
-            receipt = await self._buy_and_liquidate(position_id, "MM38" in str(sale_error))
+            receipt = await self._buy_and_liquidate(position_id, now)
             if receipt is None:
                 raise
             return receipt
         return await self._mined(tx_hash, f"liquidation of position {position_id}")
 
-    async def _buy_and_liquidate(self, position_id: int, sale_leaves_loss: bool) -> TxReceipt | None:
+    async def _buy_and_liquidate(self, position_id: int, now: int) -> TxReceipt | None:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
         reward in between. None when the purchase is not possible or not allowed."""
         async with self._buy_lock:
             quote = await self.mm.buy_quote(position_id)
             if not quote.assets:
                 return None
-            if quote.under_water and sale_leaves_loss:
-                return None  # the lender-only window applies to buying as well
             limit = self.buy_limits.get(quote.base_asset)
             if limit is None:
                 logger.warning(f"Not buying position {position_id}: no limit set for {quote.base_asset}")
+                return None
+            if quote.leaves_loss and not await self._may_realize_loss(position_id, now):
+                logger.warning(f"Not buying position {position_id}: lender-only window")
+                return None
+            doubt = await self.mm.feed_doubt(quote.base_asset, quote.assets)
+            if doubt:
+                # We would pay the feed's price, and the pool refusing it may be the pool being right.
+                logger.warning(f"Not buying position {position_id}: the oracle reports {doubt}")
+                return None
+            if await self.mm.erc223_deposit(self.from_address, quote.base_asset):
+                # The module takes the price from there, and does not fall back to the allowance.
+                logger.warning(f"Not buying position {position_id}: withdraw this wallet's ERC-223 deposit "
+                               f"of {quote.base_asset} from the module first (withdraw223)")
                 return None
 
             token = self.mm.erc20(quote.base_asset)
@@ -359,6 +383,12 @@ class LiquidatorService:
             logger.info(f"Buying the holdings of position {position_id} for about {quote.cost} "
                         f"of {quote.base_asset}")
             return await self._mined(tx_hash, f"purchase and liquidation of position {position_id}")
+
+    async def _may_realize_loss(self, position_id: int, now: int) -> bool:
+        since = await self.mm.underwater_since(position_id)
+        if since and now >= since + LENDER_WINDOW:
+            return True
+        return await self.mm.is_loss_liquidator(position_id, self.from_address)
 
     async def _approve(self, token, amount: int) -> None:
         tx_hash = await self._send(token.functions.approve(self.mm.contract.address, amount))
