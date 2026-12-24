@@ -370,10 +370,11 @@ class LiquidatorService:
             # liquidateBuy takes no maximum price, so the allowance is the maximum: 2% above the quote
             # for price moves until the transaction is mined, never above the limit.
             allowance = await token.functions.allowance(self.from_address, self.mm.contract.address).call()
-            if not quote.cost <= allowance <= max_cost:
+            cap = min(quote.cost * 102 // 100, max_cost)
+            if not quote.cost <= allowance <= cap:
                 if allowance > 0:  # USDT refuses to change a standing allowance
                     await self._approve(token, 0)
-                await self._approve(token, min(quote.cost * 102 // 100, max_cost))
+                await self._approve(token, cap)
 
             # An amount above the holding buys all of it, so a deposit made meanwhile leaves no rest.
             encode = self.mm.contract.encode_abi

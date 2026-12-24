@@ -221,6 +221,7 @@ async def test_the_approval_never_exceeds_the_limit(monkeypatch):
 @pytest.mark.parametrize("allowance, approvals", [
     (1_000_000_000, []),                                                    # enough
     (5, [("approve", 0), ("approve", 1_020_000_000)]),                      # USDT needs the reset
+    (4_000_000_000, [("approve", 0), ("approve", 1_020_000_000)]),          # left by a larger purchase
     (MAX_UINT256, [("approve", 0), ("approve", 1_020_000_000)]),            # would not cap the price
 ])
 async def test_standing_allowances(monkeypatch, allowance, approvals):
