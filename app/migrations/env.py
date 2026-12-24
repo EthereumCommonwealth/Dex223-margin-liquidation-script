@@ -14,7 +14,8 @@ from src.models import Base  # noqa
 # sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'src')))
 
 config = context.config
-config.set_main_option("sqlalchemy.url", base_config.DATABASE_URL)
+# A "%" starts an interpolation here: unescaped, it stops the migration with an error that prints the URL.
+config.set_main_option("sqlalchemy.url", base_config.DATABASE_URL.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

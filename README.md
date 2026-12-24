@@ -31,6 +31,9 @@ LIQUIDATION_BUY_LIMITS=
 LIQUIDATION_BUY_DAILY_LIMITS=
 LIQUIDATION_PRICE_PAIRS=
 ```
+Use only letters, digits, `-`, `_` and `.` in `POSTGRES_USER` and `POSTGRES_PASSWORD`. They become part of a URL, and
+characters such as `@`, `:`, `/`, `#` or `%` stop the service, with an error that can show part of the password.
+
 `SWEEP_EVERY_BLOCKS`: check every open position each this many blocks (0 disables). Prices also move with no
 pool event, so this is what notices a Chainlink update. One RPC call per open position.
 
