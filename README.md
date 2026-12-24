@@ -28,11 +28,13 @@ HTTP_RPC_URL=<RPC_URL>
 # Optional
 SWEEP_EVERY_BLOCKS=5
 LIQUIDATION_BUY_LIMITS=
+LIQUIDATION_BUY_DAILY_LIMITS=
+LIQUIDATION_PRICE_PAIRS=
 ```
 `SWEEP_EVERY_BLOCKS`: check every open position each this many blocks (0 disables). Prices also move with no
 pool event, so this is what notices a Chainlink update. One RPC call per open position.
 
-`LIQUIDATION_BUY_LIMITS`: see "Buying the holdings" below. Empty means the service never buys.
+`LIQUIDATION_*`: see "Buying the holdings" below. Empty means the service never buys.
 
 ### 1.3. Build docker image and run the container
 ```bash
@@ -45,23 +47,33 @@ A liquidation sells the position's holdings into the Dex223 pool, for at least 9
 pool is too shallow or its price is off, that sale reverts and the loan stays open. The margin module with
 `liquidateBuy` then lets the liquidator buy the holdings itself at 97% of the liquidation price.
 
-The service does this only for base assets listed in `LIQUIDATION_BUY_LIMITS`, as
-`<base asset address>=<whole tokens>`, comma separated:
+The service does this only for base assets listed in `LIQUIDATION_BUY_LIMITS`. Each of them also needs a daily limit
+and a market price pair, or the service does not start. Entries are `<token address>=<value>`, comma separated:
 ```env
 LIQUIDATION_BUY_LIMITS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=5000
+LIQUIDATION_BUY_DAILY_LIMITS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=20000
+LIQUIDATION_PRICE_PAIRS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=USDCUSD,0xb16F35c0Ae2912430DAc15764477E179D9B9EbEa=ETHUSD
 ```
-- The number is the most it pays for one position. The wallet's balance limits the total.
-- The wallet must hold that base asset, plus ETH for gas. The asset must support `approve` and `transferFrom`.
+- `LIQUIDATION_BUY_LIMITS`: the most it pays for one position, in whole tokens.
+- `LIQUIDATION_BUY_DAILY_LIMITS`: the most it pays in any 24 hours, over all positions. Purchases are recorded in the
+  database before they are sent, at up to 2% above the quote, so a restart does not reset the total. **A new database
+  does.**
+- `LIQUIDATION_PRICE_PAIRS`: the [Kraken](https://docs.kraken.com/api/docs/rest-api/get-ticker-information) pair
+  against USD for the base asset and for each token you are willing to buy. The service does not pay more than the
+  holdings would sell for there, and does not buy when a token has no pair or Kraken does not answer. List the ERC-223
+  address of a token separately.
+- The wallet must hold the base asset, plus ETH for gas. The asset must support `approve` and `transferFrom`.
 - The purchase and the closing `liquidate` go in one transaction. It approves the module for the quoted price plus
-  2%, never more than the limit.
+  2%, never more than a limit.
 - **The bought tokens stay in the wallet and are not sold.** Their price can fall until you sell them.
-- It buys a whole position or nothing.
-- It does not buy while the oracle reports the price feed as down, or in disagreement with its second source. A token
-  with no second source gets no such check: if its feed is wrong, the service pays the wrong price.
-- **There is no total limit over time.** A feed that lags a falling market lets someone open many loans and have the
-  service buy each one above the market price, until the wallet is empty. Keep in the wallet only what you accept
-  losing, and leave this off on mainnet until a total limit and a second price check are in place.
+- It buys a whole position or nothing, and not while the oracle reports the price feed as down or in disagreement with
+  its second source.
 - There is no minimum size: on a very small loan the gas can cost more than the 3% discount.
+
+### Reporting price feeds that are down
+Every minute the service checks the Chainlink feed of each token held in an open position. While one is down, it
+reports that to the oracle (`poke`) every 5 minutes, which costs gas. The oracle needs these reports to switch to a
+token's second source, and to let its owner replace a dead feed without the two-day wait.
 
 ## 2. Help commands
 Check logs

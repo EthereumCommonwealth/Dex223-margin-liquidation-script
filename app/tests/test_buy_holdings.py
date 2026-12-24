@@ -25,6 +25,7 @@ from config import Settings, settings  # noqa: E402
 from core.contracts import BuyQuote, MarginModuleClient  # noqa: E402
 from core.utils.w3 import load_abi  # noqa: E402
 from services import liquidator as liq_mod  # noqa: E402
+from services.market_price import NoMarketPrice  # noqa: E402
 from services.liquidator import (  # noqa: E402
     LENDER_WINDOW, MAX_UINT256, LiquidatorService, SubjectToLiquidation,
 )
@@ -83,12 +84,45 @@ class Repo:
         raise AssertionError("the stored prediction must not be touched")
 
 
+class Purchases:
+    rows: dict = {}
+
+    def __init__(self, session_factory=None):
+        pass
+
+    async def spent(self, base, since, *, excluding):
+        return sum(a for p, (b, a, at) in Purchases.rows.items() if b == base and at > since and p != excluding)
+
+    async def reserve(self, pid, base, amount, at):
+        first = pid not in Purchases.rows
+        Purchases.rows[pid] = (base, amount, at)
+        return first
+
+    async def release(self, pid):
+        del Purchases.rows[pid]
+
+
+class Market:
+    def __init__(self, prices):
+        self.prices = prices
+
+    async def usd(self, token):
+        if token not in self.prices:
+            raise NoMarketPrice(token)
+        price = self.prices[token]
+        price = price.pop(0) if len(price) > 1 else price[0]
+        return price, price
+
+
 def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", cost=1_000_000_000,
           balance=10_000_000_000, allowance=0, leaves_loss=False, since=0, buy_error=None,
           lender=False, doubt=None, deposit=0, sale_data="0x08c379a0", under_water=False,
+          daily="100000", bought=(), prices=None, lost_receipt=False,
           subject=FROZEN, assets=(WETH,), status=1):
     monkeypatch.setattr(liq_mod, "PositionRepository", Repo)
+    monkeypatch.setattr(liq_mod, "PurchaseRepository", Purchases)
     Repo.liquidated = []
+    Purchases.rows = dict(bought)
     svc = LiquidatorService.__new__(LiquidatorService)
     svc.sf = None
     svc.from_address, svc.liquidate_address = US, RECEIVER
@@ -96,6 +130,9 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     svc._busy, svc._buy_lock, svc._window_not_started = set(), asyncio.Lock(), set()
     svc.frozen_positions = {7: 50}
     svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
+    svc.daily_limits = {BASE: Decimal(daily)}
+    # Each holding is 1,031 tokens, and a purchase costs 1,000 dollars unless the test says otherwise.
+    svc.market = Market({BASE: [Decimal(1)], **{a: [Decimal(1)] for a in assets}, **(prices or {})})
 
     mm = MarginModuleClient(
         AsyncWeb3(), settings.MARGIN_MODULE_ADDRESS, load_abi(settings.ABI_PATH / "margin_module.json")
@@ -105,7 +142,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
         return subject
 
     async def quote(pid):
-        return BuyQuote(BASE, list(assets), cost, leaves_loss)
+        return BuyQuote(BASE, list(assets), [1_031_000_000] * len(assets), cost, leaves_loss)
 
     async def underwater(pid):
         return since
@@ -139,9 +176,11 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
 
     class Eth:
         async def wait_for_transaction_receipt(self, tx_hash, timeout):
+            if lost_receipt and sent[-1][0] == "multicall":
+                raise TimeoutError("no receipt")
             return {"status": status, "blockNumber": 52}
 
-    svc._send = send
+    svc.send = send
     svc.w3 = type("W3", (), {"eth": Eth()})()
     return svc, sent
 
@@ -178,6 +217,9 @@ async def test_buys_everything_and_closes_in_one_transaction(monkeypatch):
     {"leaves_loss": True},                         # lender-only window, not started
     {"leaves_loss": True, "since": BLOCK["timestamp"] - LENDER_WINDOW + 1},  # still running
     {"doubt": "SecondDisagrees"},                  # the feed may be the one that is wrong
+    {"daily": "999.999999"},                       # above the daily limit
+    {"daily": "5000", "bought": {3: (BASE, 4_000_000_001, 2 ** 40)}},  # too little of it left
+    {"prices": {WETH: [Decimal("0.96")]}},         # 989.76 of holdings for 1,000
     {"deposit": 10},                               # the module would take the price from it
     {"sale_error": "request rate exceeded", "sale_data": {"see": "docs"}},  # provider, not contract
     {"sale_error": "request rate exceeded", "sale_data": None},
@@ -325,17 +367,88 @@ async def test_quote_matches_the_modules_price(debt, loss):
         "getPositionStatus": lambda self, _: View([debt, 1_100]),
     })()
     mm.contract = type("C", (), {"functions": functions})()
-    assert await mm.buy_quote(1) == BuyQuote(BASE, [WETH], 971, loss)
+    assert await mm.buy_quote(1) == BuyQuote(BASE, [WETH], [5], 971, loss)
 
 
-def _settings(value):
-    return Settings(_env_file=None, LIQUIDATION_BUY_LIMITS=value)
+async def test_a_missing_market_price_stops_the_purchase(monkeypatch):
+    for missing in (BASE, WETH):
+        svc, sent = build(monkeypatch)
+        del svc.market.prices[missing]
+        await svc.liquidate(7, BLOCK)
+        assert sent == []
+
+
+async def test_the_market_is_asked_again_after_the_approvals(monkeypatch):
+    svc, sent = build(monkeypatch, prices={WETH: [Decimal(1), Decimal("0.5")]})
+    await svc.liquidate(7, BLOCK)
+    assert [name for name, _ in sent] == ["approve"]
+    assert Purchases.rows == {} and Repo.liquidated == []
+
+
+async def test_a_purchase_counts_against_the_daily_limit(monkeypatch):
+    svc, sent = build(monkeypatch, daily="2000")
+    svc.frozen_positions = {7: 50, 8: 50}
+    await svc.liquidate(7, BLOCK)
+    assert Purchases.rows[7][:2] == (BASE, 1_020_000_000)
+    await svc.liquidate(8, BLOCK)  # 980 left, 1,000 needed
+    assert Repo.liquidated == [7]
+
+    bought_at = Purchases.rows[7][2]
+    Purchases.rows[7] = (BASE, 1_020_000_000, bought_at - liq_mod.DAY - 1)  # a day later
+    await svc.liquidate(8, BLOCK)
+    assert Repo.liquidated == [7, 8]
+
+
+async def test_the_approval_never_exceeds_what_is_left_for_the_day(monkeypatch):
+    svc, sent = build(monkeypatch, daily="1010")
+    await svc.liquidate(7, BLOCK)
+    assert sent[0] == ("approve", 1_010_000_000)
+
+
+@pytest.mark.parametrize("case, kept", [
+    ({"buy_error": "execution reverted: MM34"}, True),   # no revert data here: not certain, so kept
+    ({"status": 0}, False),                               # mined and reverted: nothing was spent
+    ({"lost_receipt": True}, True),                       # may still be mined
+])
+async def test_only_a_purchase_that_certainly_failed_is_forgotten(monkeypatch, case, kept):
+    svc, _ = build(monkeypatch, allowance=1_000_000_000, **case)
+    await svc.liquidate(7, BLOCK)
+    assert (7 in Purchases.rows) is kept
+
+
+async def test_a_later_failure_does_not_erase_an_earlier_unknown(monkeypatch):
+    """The first transaction may have been mined, which is exactly why the second one reverts."""
+    earlier = {7: (BASE, 1_020_000_000, 2 ** 40)}
+    svc, _ = build(monkeypatch, allowance=1_000_000_000, status=0, bought=earlier)
+    await svc.liquidate(7, BLOCK)
+    assert 7 in Purchases.rows
+
+
+def _settings(value, **other):
+    tokens = [e.split("=")[0].strip() for e in value.split(",")]
+    values = {
+        "LIQUIDATION_BUY_DAILY_LIMITS": ",".join(f"{t}=1" for t in dict.fromkeys(tokens) if t),
+        "LIQUIDATION_PRICE_PAIRS": ",".join(f"{t}=ETHUSD" for t in dict.fromkeys(tokens) if t),
+        **other,
+    }
+    return Settings(_env_file=None, LIQUIDATION_BUY_LIMITS=value, **values)
 
 
 def test_limits_are_read_from_the_environment():
     assert _settings("").LIQUIDATION_BUY_LIMITS == {}
-    parsed = _settings(f"{BASE.lower()}=5000, {WETH}=1.5").LIQUIDATION_BUY_LIMITS
-    assert parsed == {BASE: Decimal(5000), WETH: Decimal("1.5")}
+    parsed = _settings(f"{BASE.lower()}=5000, {WETH}=1.5")
+    assert parsed.LIQUIDATION_BUY_LIMITS == {BASE: Decimal(5000), WETH: Decimal("1.5")}
+    assert parsed.LIQUIDATION_PRICE_PAIRS == {BASE: "ETHUSD", WETH: "ETHUSD"}
+
+
+@pytest.mark.parametrize("missing", [
+    {"LIQUIDATION_BUY_DAILY_LIMITS": ""},
+    {"LIQUIDATION_PRICE_PAIRS": f"{WETH}=ETHUSD"},
+    {"LIQUIDATION_PRICE_PAIRS": f"{BASE}=ETH USD&x=1"},
+])
+def test_buying_does_not_start_without_its_safeguards(missing):
+    with pytest.raises(ValidationError):
+        _settings(f"{BASE}=5000", **missing)
 
 
 @pytest.mark.parametrize("value", [
