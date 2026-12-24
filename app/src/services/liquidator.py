@@ -134,7 +134,7 @@ class LiquidatorService:
         self._refused_until: dict[int, float] = {}  # positionId -> when to look at a refused purchase again
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
         self._buy_lock = asyncio.Lock()
-        self._buys_begun = self._buys_over = 0  # begun includes those waiting for the lock
+        self._buys_begun = self._buys_over = 0  # only those that passed the checks and spend money
         # Positions we only look at take turns too, or many would flood the price source. Not with the lock
         # above: a purchase must not wait for them.
         self._check_lock = asyncio.Lock()
@@ -437,17 +437,16 @@ class LiquidatorService:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
         reward in between. None when there is nothing we ever buy, PurchaseRefused when not now."""
         approvals: list[HexBytes] = []
-        self._buys_begun += 1
-        try:
-            async with self._buy_lock:
+        async with self._buy_lock:
+            try:
                 now = await self._require_live_freeze(position_id)
                 return await self._buy(position_id, now, approvals)
-        except (PurchaseRefused, NotEnoughEth) as e:
-            if approvals:
-                raise RefusedAfterApproval(f"after an approval: {e}") from e
-            raise
-        finally:
-            self._buys_over += 1
+            except (PurchaseRefused, NotEnoughEth) as e:
+                if approvals:
+                    raise RefusedAfterApproval(f"after an approval: {e}") from e
+                raise
+            finally:
+                self._buys_over = self._buys_begun
 
     async def _chain_time(self) -> int:
         return (await self.w3.eth.get_block("latest"))["timestamp"]
@@ -493,6 +492,7 @@ class LiquidatorService:
         offer = await self._offer(position_id, now)
         if offer is None:
             return None
+        self._buys_begun += 1
         quote, cap, unit = offer
         base = quote.base_asset
         token = self.mm.erc20(base)

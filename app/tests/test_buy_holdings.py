@@ -604,6 +604,17 @@ async def test_no_freeze_while_a_purchase_is_under_way(monkeypatch, starts):
     assert froze == [7]
 
 
+async def test_a_refused_purchase_does_not_hold_up_the_checks(monkeypatch):
+    """With many refused positions one of them is nearly always being tried."""
+    svc, sent = build(monkeypatch, limit="999")
+    await svc.liquidate(7, BLOCK)
+    assert 7 in svc._refused_until and svc._buys_begun == svc._buys_over == 0
+
+    svc, sent = build(monkeypatch, status=0)  # one that spends money, and fails
+    await svc.liquidate(7, BLOCK)
+    assert sent and svc._buys_begun == svc._buys_over == 1
+
+
 async def test_a_failed_broadcast_still_shows_that_the_sale_works(monkeypatch):
     svc, _ = build(monkeypatch)
     svc._sale_retry_at = {7: time.time() + 9999}
