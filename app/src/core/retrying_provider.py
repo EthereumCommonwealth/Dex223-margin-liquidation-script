@@ -1,7 +1,14 @@
 import asyncio
+
 from aiohttp.client_exceptions import ClientConnectorError, ClientConnectorDNSError
 from web3.providers.rpc import AsyncHTTPProvider
 from loguru import logger
+
+
+def describe(error: Exception) -> str:
+    """Without the error's text: it can repeat the provider's URL, and that holds the API key."""
+    status = getattr(error, "status", None)
+    return type(error).__name__ + (f" (HTTP {status})" if status else "")
 
 
 class RetryingHTTPProvider(AsyncHTTPProvider):
@@ -15,12 +22,12 @@ class RetryingHTTPProvider(AsyncHTTPProvider):
                 return await super().make_request(method, params)
             except (ClientConnectorDNSError, ClientConnectorError) as e:
                 logger.warning(
-                    f"[RPC retry] {method} → {self.endpoint_uri}: {e}. "
+                    f"[RPC retry] {method}: {describe(e)}. "
                     f"Retry after {retry_delay}s"
                 )
             except Exception as e:
                 logger.warning(
-                    f"[RPC error] {method} → {self.endpoint_uri}: {e}. "
+                    f"[RPC error] {method}: {describe(e)}. "
                     f"Retry after {retry_delay}s"
                 )
             await asyncio.sleep(retry_delay)

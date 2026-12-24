@@ -30,6 +30,9 @@ class FakeEth:
         self._raise = raise_on_receipt
         self.chain_id = 11155111
 
+    async def get_block(self, _):
+        return {"timestamp": 0}  # the block the test passes is newer
+
     async def wait_for_transaction_receipt(self, tx_hash, timeout=600):
         if self._raise:
             raise self._raise
@@ -73,14 +76,23 @@ def build(monkeypatch, eth, subject, send_raises=None):
     svc._liquidate_attempts = {}
     svc._busy = set()
     svc._loss_window_until = {}
+    svc._window_not_started = set()
+    svc._sale_retry_at = {}
+    svc.buy_limits, svc._refused_until = {}, {}
 
     class FakeMM:
         async def subject_to_liquidation(self, pid):
             return subject
 
+        async def underwater_since(self, pid):
+            return None
+
+        def only_froze(self, pid, receipt):
+            return False
+
     svc.mm = FakeMM()
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         if send_raises:
             raise send_raises
         return FakeHash(b"\x11" * 32)
@@ -235,7 +247,7 @@ async def test_mm38_holds_the_position_until_the_lender_window_ends(monkeypatch)
 
     sent = []
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         sent.append(pid)
         return FakeHash(b"\x22" * 32)
 
@@ -263,7 +275,7 @@ async def test_a_position_in_flight_is_not_started_twice(monkeypatch):
     sent = []
     gate = asyncio.Event()
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         sent.append(pid)
         await gate.wait()
         return FakeHash(b"\x33" * 32)

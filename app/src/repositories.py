@@ -4,10 +4,10 @@ from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy import select, delete, update, exists
+from sqlalchemy import select, delete, update, exists, func
 from sqlalchemy.dialects.postgresql import insert
 
-from models import Position, Pool, position_pool
+from models import Position, Pool, Purchase, position_pool
 from core.utils.w3 import ADDRESS_ZERO
 
 
@@ -204,3 +204,27 @@ class PoolRepository(BaseRepository):
         async with self._session_scope(tx=False) as s:
             res = await s.execute(stmt)
             return res.scalars().all()
+
+
+class PurchaseRepository(BaseRepository):
+    async def spent(self, base_asset: str, since: int, *, excluding: int) -> int:
+        """Recorded for the base asset since then, apart from one position's own record."""
+        stmt = select(func.coalesce(func.sum(Purchase.amount), 0)).where(
+            Purchase.base_asset == base_asset, Purchase.at > since, Purchase.position_id != excluding
+        )
+        async with self._session_scope(tx=False) as s:
+            return int((await s.execute(stmt)).scalar_one())
+
+    async def reserve(self, position_id: int, base_asset: str, amount: int, at: int) -> bool:
+        """Record a purchase before it is sent. False when an earlier attempt already had a record."""
+        async with self._session_scope(tx=True) as s:
+            earlier = await s.get(Purchase, position_id)
+            if earlier is None:
+                s.add(Purchase(position_id=position_id, base_asset=base_asset, amount=amount, at=at))
+                return True
+            earlier.amount, earlier.at = max(int(earlier.amount), amount), at
+            return False
+
+    async def release(self, position_id: int) -> None:
+        async with self._session_scope(tx=True) as s:
+            await s.execute(delete(Purchase).where(Purchase.position_id == position_id))

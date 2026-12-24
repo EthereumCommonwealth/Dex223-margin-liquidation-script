@@ -64,7 +64,7 @@ class StartupInitializer:
                 return False
             if dto.liquidator is None:
                 return False
-            if dto.liquidator.lower() != self.liquidator.liquidate_address.lower():
+            if dto.liquidator.lower() != self.liquidator.from_address.lower():
                 return False  # somebody else holds the freeze
             if freeze_lapsed(dto, int(time.time())):
                 return False  # lapsed: _freeze_if_eligible renews it

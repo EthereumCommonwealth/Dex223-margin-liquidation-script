@@ -16,6 +16,7 @@ from services.positions import PositionService
 from services.pools import PoolService
 from services.event_orchestrator import EventOrchestrator
 from services.liquidator import LiquidatorService
+from services.feed_outages import FeedOutageReporter
 from services.startup_initializer import StartupInitializer
 
 HANDLE_BLOCK_ATTEMPTS = 5
@@ -48,6 +49,8 @@ async def main():
         w3=w3, topics=topics, mm=mm, positions=pos_service, pools=pool_service
     )
     liquidator = LiquidatorService(w3=w3, mm=mm, session_factory=SessionFactory)
+
+    feed_outages = FeedOutageReporter(mm=mm, pools=pool_service, send=liquidator.send)
 
     # Initialization of all positions
     initializer = StartupInitializer(
@@ -120,7 +123,7 @@ async def main():
             finally:
                 queue.task_done()
 
-    await asyncio.gather(poller.run(), worker())
+    await asyncio.gather(poller.run(), worker(), feed_outages.run())
 
 
 if __name__ == "__main__":

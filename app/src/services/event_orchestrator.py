@@ -80,9 +80,9 @@ class EventOrchestrator:
                 emitted.add(pid)
                 yield pid
 
-        # 5) The oracle values holdings at a TWAP, which keeps moving for its whole window after the
-        # last swap, with no further events. A position can cross the threshold in that tail (Sepolia
-        # v4 position 36, 2026-10-31), so every open position is rechecked periodically.
+        # 5) The oracle's price moves without pool events: Chainlink feeds update on their own, and a
+        # TWAP keeps moving for its whole window after the last swap. A position can cross the threshold
+        # that way (Sepolia v4 position 36, 2026-10-31), so every open position is rechecked periodically.
         every = self.sweep_every_blocks
         if every > 0 and block["number"] % every == 0:
             for pid in await self.pools.open_positions():

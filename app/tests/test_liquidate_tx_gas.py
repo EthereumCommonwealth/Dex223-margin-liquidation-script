@@ -15,7 +15,7 @@ os.environ.setdefault("MARGIN_MODULE_ADDRESS", "0x5D63230470AB553195dfaf794de3e9
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@localhost/db")
 
 import pytest  # noqa: E402
-from services.liquidator import LiquidatorService  # noqa: E402
+from services.liquidator import LiquidatorService, NotEnoughEth  # noqa: E402
 
 
 class _Call:
@@ -44,6 +44,7 @@ class _Eth:
     )})()
 
     def __init__(self):
+        self.balance = 10 ** 18
         self.mined = 0  # transactions the node has accepted
 
     async def get_transaction_count(self, addr, block):
@@ -59,6 +60,9 @@ class _Eth:
     @property
     def max_priority_fee(self):
         return self._value(1_000_000_000)
+
+    async def get_balance(self, addr):
+        return self.balance
 
     async def fee_history(self, n, block, pct):
         return {"baseFeePerGas": [1_000_000_000]}
@@ -85,6 +89,24 @@ async def test_gas_limit_is_the_estimate_plus_buffer_capped(estimate, expected):
     await svc._send_liquidate_tx(0)
     assert sent[0]["gas"] == expected
     assert sent[0]["gas"] <= 2 ** 24
+
+
+# base fee 1 gwei, priority fee 1 + 2 gwei
+@pytest.mark.parametrize("balance_gwei_per_gas, max_fee_gwei", [(100, 5), (4.5, 4.5), (4.25, 4.25)])
+async def test_fee_headroom_fits_the_balance(balance_gwei_per_gas, max_fee_gwei):
+    svc, sent = _service(100_000)
+    svc.w3.eth.balance = int(130_000 * balance_gwei_per_gas * 10 ** 9)
+    await svc._send_liquidate_tx(0)
+    assert sent[0]["maxFeePerGas"] == max_fee_gwei * 10 ** 9
+
+
+async def test_nothing_is_sent_without_fee_headroom():
+    """It would be stuck as soon as the base fee rises, and every later transaction behind it."""
+    svc, sent = _service(100_000)
+    svc.w3.eth.balance = 130_000 * 4_249_999_999
+    with pytest.raises(NotEnoughEth):
+        await svc._send_liquidate_tx(0)
+    assert sent == [] and svc.w3.eth.mined == 0
 
 
 class _RevertingOnce(_Call):

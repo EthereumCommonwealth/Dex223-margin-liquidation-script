@@ -39,7 +39,7 @@ def setup_logger(
         retention: str = "7 days",
         compression: str = "zip",
         backtrace: bool = True,
-        diagnose: bool = True,
+        diagnose: bool = False,  # True prints the values of variables in tracebacks, the private key included
 ):
     """Configuration Loguru for integration with logging."""
     logger.remove()

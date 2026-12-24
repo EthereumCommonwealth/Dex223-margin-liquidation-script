@@ -4,6 +4,7 @@ from typing import List
 from sqlalchemy import (
     MetaData,
     BigInteger,
+    Numeric,
     String,
     Table,
     Column,
@@ -97,3 +98,14 @@ class Pool(Base):
         back_populates="pools",
         cascade="all, delete"
     )
+
+
+class Purchase(Base):
+    """What this wallet paid, or may have paid, for a position's holdings. One row per position, because a
+    position is bought whole and once. Counts against the daily limit."""
+    __tablename__ = 'purchases'
+
+    position_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    base_asset: Mapped[str] = mapped_column(String(42))
+    amount: Mapped[int] = mapped_column(Numeric(78, 0), comment="Most the purchase could cost, in base units")
+    at: Mapped[int] = mapped_column(BigInteger, index=True, comment="Unix time")
