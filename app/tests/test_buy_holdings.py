@@ -17,6 +17,7 @@ import time  # noqa: E402
 from decimal import Decimal  # noqa: E402
 
 import pytest  # noqa: E402
+from hexbytes import HexBytes  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from web3 import AsyncWeb3  # noqa: E402
 from web3.exceptions import ContractLogicError, Web3RPCError  # noqa: E402
@@ -119,7 +120,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
           balance=10_000_000_000, allowance=0, leaves_loss=False, since=0, buy_error=None,
           lender=False, doubt=None, deposit=0, sale_data="0x08c379a0", under_water=False,
           daily="100000", bought=(), prices=None, lost_receipt=False, broadcast_error=None, erc20=None,
-          later_costs=(),
+          later_costs=(), logs=(),
           subject=FROZEN, assets=(WETH,), status=1):
     monkeypatch.setattr(liq_mod, "PositionRepository", Repo)
     monkeypatch.setattr(liq_mod, "PurchaseRepository", Purchases)
@@ -193,7 +194,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
         async def wait_for_transaction_receipt(self, tx_hash, timeout):
             if lost_receipt and sent[-1][0] == "multicall":
                 raise TimeoutError("no receipt")
-            return {"status": status, "blockNumber": 52}
+            return {"status": status, "blockNumber": 52, "logs": logs}
 
     svc.send = send
     svc.w3 = type("W3", (), {"eth": Eth()})()
@@ -519,6 +520,44 @@ async def test_a_provider_error_does_not_lose_the_sale_failure(monkeypatch, fail
         svc.mm.buy_quote = broken
     await svc.liquidate(7, BLOCK)
     assert svc._sale_retry_at[7] > time.time() and svc._liquidate_attempts == {7: 1}
+
+
+async def test_a_failed_window_read_does_not_stop_the_purchase(monkeypatch):
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38")
+
+    async def broken(_):
+        raise Web3RPCError("rate limited")
+
+    svc.mm.underwater_since = broken
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == [7]
+
+
+async def test_an_old_block_does_not_hide_that_the_freeze_lapsed(monkeypatch):
+    svc, sent = build(monkeypatch, sale_error=None)
+    svc.w3.eth.now = 4000
+    froze = []
+
+    async def freeze(pid, block):
+        froze.append(pid)
+
+    svc._freeze = freeze
+    await svc.liquidate(7, BLOCK)
+    assert froze == [7] and sent == [] and Repo.liquidated == []
+
+
+@pytest.mark.parametrize("frozen_id, closed", [(7, False), (8, True)])
+async def test_a_freeze_is_not_recorded_as_a_liquidation(monkeypatch, frozen_id, closed):
+    log = {
+        "address": settings.MARGIN_MODULE_ADDRESS, "blockNumber": 52, "logIndex": 0, "transactionIndex": 0,
+        "blockHash": b"\0" * 32, "transactionHash": b"\0" * 32, "data": HexBytes((100).to_bytes(32, "big")),
+        "topics": [AsyncWeb3.keccak(text="PositionFrozen(uint256,address,uint256)"),
+                   HexBytes(frozen_id.to_bytes(32, "big")), HexBytes(int(US, 16).to_bytes(32, "big"))],
+    }
+    svc, _ = build(monkeypatch, sale_error=None, logs=[log])
+    await svc.liquidate(7, BLOCK)
+    assert Repo.liquidated == ([7] if closed else [])
+    assert svc.frozen_positions == ({} if closed else {7: 52})
 
 
 async def test_a_purchase_does_not_wait_for_the_checks(monkeypatch):

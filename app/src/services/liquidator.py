@@ -288,10 +288,12 @@ class LiquidatorService:
 
             # Once our freeze has lapsed, liquidate() only renews it. Sending it here used to be
             # recorded as a liquidation, and the open position was never looked at again.
-            age = freeze_age(subject, block["timestamp"])
+            # The block may be minutes old: the worker waits for the receipts of its freezes first.
+            now = max(block["timestamp"], await self._chain_time())
+            age = freeze_age(subject, now)
             if age is not None and age > MAX_FREEZE_DURATION - FREEZE_LAPSE_MARGIN:
                 if age > MAX_FREEZE_DURATION:
-                    if not await self._worth_a_freeze(position_id, block["timestamp"]):
+                    if not await self._worth_a_freeze(position_id, now):
                         return  # still queued, so the next block decides
                     logger.warning(f"Our freeze on position {position_id} has lapsed; renewing it")
                     self.frozen_positions.pop(position_id, None)
@@ -301,6 +303,10 @@ class LiquidatorService:
                 return
 
             receipt = await self._complete(position_id)
+            if self.mm.only_froze(position_id, receipt):
+                logger.warning(f"Position {position_id} was only frozen again; completing it next")
+                self.frozen_positions[position_id] = receipt["blockNumber"]
+                return
 
             # only now is the position genuinely liquidated
             await PositionRepository(session_factory=self.sf).set_liquidated(position_id)
@@ -408,7 +414,10 @@ class LiquidatorService:
             if short:
                 # Before buying, so that no failure there can lose it.
                 self._sale_retry_at.setdefault(position_id, time.time() + DAY)
-                self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
+                try:
+                    self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
+                except Exception as e:  # only refines the time, so no reason not to buy
+                    logger.warning(f"Could not read the lender-only window of position {position_id}: {e!r}")
             try:
                 receipt = await self._buy_and_liquidate(position_id)
             except LenderWindow:
@@ -433,10 +442,13 @@ class LiquidatorService:
                     raise RefusedAfterApproval(f"after an approval: {e}") from e
                 raise
 
+    async def _chain_time(self) -> int:
+        return (await self.w3.eth.get_block("latest"))["timestamp"]
+
     async def _require_live_freeze(self, position_id: int) -> int:
         """The current block's time. Waiting for another purchase can outlast our freeze, and without one
         the approvals would be paid for nothing."""
-        now = (await self.w3.eth.get_block("latest"))["timestamp"]
+        now = await self._chain_time()
         subject = await self.mm.subject_to_liquidation(position_id)
         age = freeze_age(subject, now)
         if (subject.status is not True or subject.liquidated or subject.liquidator != self.from_address

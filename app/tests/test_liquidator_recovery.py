@@ -30,6 +30,9 @@ class FakeEth:
         self._raise = raise_on_receipt
         self.chain_id = 11155111
 
+    async def get_block(self, _):
+        return {"timestamp": 0}  # the block the test passes is newer
+
     async def wait_for_transaction_receipt(self, tx_hash, timeout=600):
         if self._raise:
             raise self._raise
@@ -83,6 +86,9 @@ def build(monkeypatch, eth, subject, send_raises=None):
 
         async def underwater_since(self, pid):
             return None
+
+        def only_froze(self, pid, receipt):
+            return False
 
     svc.mm = FakeMM()
 
