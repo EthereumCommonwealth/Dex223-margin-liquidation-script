@@ -86,7 +86,7 @@ def build(monkeypatch, eth, subject, send_raises=None):
 
     svc.mm = FakeMM()
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         if send_raises:
             raise send_raises
         return FakeHash(b"\x11" * 32)
@@ -241,7 +241,7 @@ async def test_mm38_holds_the_position_until_the_lender_window_ends(monkeypatch)
 
     sent = []
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         sent.append(pid)
         return FakeHash(b"\x22" * 32)
 
@@ -269,7 +269,7 @@ async def test_a_position_in_flight_is_not_started_twice(monkeypatch):
     sent = []
     gate = asyncio.Event()
 
-    async def _send(pid):
+    async def _send(pid, before_broadcast=None):
         sent.append(pid)
         await gate.wait()
         return FakeHash(b"\x33" * 32)

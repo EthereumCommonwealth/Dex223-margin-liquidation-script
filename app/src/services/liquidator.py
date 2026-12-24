@@ -134,6 +134,9 @@ class LiquidatorService:
         self._refused_until: dict[int, float] = {}  # positionId -> when to look at a refused purchase again
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
         self._buy_lock = asyncio.Lock()
+        # Positions we only look at take turns too, or many would flood the price source. Not with the lock
+        # above: a purchase must not wait for them.
+        self._check_lock = asyncio.Lock()
         if self.buy_limits:
             logger.info(f"Buying holdings is on for base assets {', '.join(self.buy_limits)}")
 
@@ -288,7 +291,8 @@ class LiquidatorService:
             age = freeze_age(subject, block["timestamp"])
             if age is not None and age > MAX_FREEZE_DURATION - FREEZE_LAPSE_MARGIN:
                 if age > MAX_FREEZE_DURATION:
-                    await self._require_reason_to_freeze(position_id, block["timestamp"])
+                    if not await self._worth_a_freeze(position_id, block["timestamp"]):
+                        return  # still queued, so the next block decides
                     logger.warning(f"Our freeze on position {position_id} has lapsed; renewing it")
                     self.frozen_positions.pop(position_id, None)
                     self._liquidate_attempts.pop(position_id, None)
@@ -296,12 +300,13 @@ class LiquidatorService:
                 # else: too close to call; still queued, so the next block decides
                 return
 
-            receipt = await self._complete(position_id, block["timestamp"])
+            receipt = await self._complete(position_id)
 
             # only now is the position genuinely liquidated
             await PositionRepository(session_factory=self.sf).set_liquidated(position_id)
             self.frozen_positions.pop(position_id, None)
             self._liquidate_attempts.pop(position_id, None)
+            self._sale_retry_at.pop(position_id, None)
             logger.info(f"Liquidated position {position_id} in block {receipt['blockNumber']}")
         except Exception as e:
             if isinstance(e, (PurchaseRefused, NotEnoughEth)):
@@ -321,6 +326,7 @@ class LiquidatorService:
                 self._loss_window_until[position_id] = until
                 self.frozen_positions.pop(position_id, None)
                 self._liquidate_attempts.pop(position_id, None)
+                self._sale_retry_at.pop(position_id, None)
                 logger.warning(
                     f"Position {position_id} would leave the lender short: lender-only window (MM38). "
                     f"Not retrying before {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(until))} UTC"
@@ -344,17 +350,25 @@ class LiquidatorService:
                     f"(attempt {attempts}/{self.MAX_LIQUIDATE_ATTEMPTS}): {e}"
                 )
 
-    async def _require_reason_to_freeze(self, position_id: int, now: int) -> None:
-        """PurchaseRefused while a new freeze would only burn gas: neither way to close it is open."""
+    async def _worth_a_freeze(self, position_id: int, now: int) -> bool:
+        """False while a purchase is under way, PurchaseRefused while a new freeze would only burn gas
+        because neither way to close the position is open."""
         if time.time() < self._sale_retry_at.get(position_id, 0):
             # A freeze that finds the position under water starts the lender-only window.
             starts_window = (await self.mm.underwater_since(position_id) == 0
                              and await self.mm.under_water(position_id))
             if not starts_window:
-                async with self._buy_lock:  # one at a time, or many positions would flood the price source
+                async with self._check_lock:
+                    # What is left to spend is only known once a purchase is over, and until then it should
+                    # not have to share the price source.
+                    if self._buy_lock.locked():
+                        return False
                     if await self._offer(position_id, now) is None:
                         raise PurchaseRefused("nothing we buy")
+                    if self._buy_lock.locked():
+                        return False
         self._sale_retry_at.pop(position_id, None)
+        return True
 
     async def _loss_window_end(self, position_id: int) -> int:
         now = int(time.time())
@@ -371,41 +385,64 @@ class LiquidatorService:
         self._window_not_started.discard(position_id)
         return max(end, now + FREEZE_LAPSE_MARGIN)
 
-    async def _complete(self, position_id: int, now: int) -> TxReceipt:
+    async def _complete(self, position_id: int) -> TxReceipt:
         """Close a position we froze: sell its holdings into the Dex223 pool or, when that cannot be
         done and the operator allows it, buy them from the position ourselves."""
-        self._sale_retry_at.pop(position_id, None)  # the sale is tried right here
+        # _sale_retry_at changes only when the sale gave an answer: a provider error is none.
+        async def sale_works() -> None:
+            self._sale_retry_at.pop(position_id, None)
+
         try:
-            tx_hash = await self._send_liquidate_tx(position_id)
+            tx_hash = await self._send_liquidate_tx(position_id, sale_works)
+        except NotEnoughEth:
+            self._sale_retry_at.pop(position_id, None)  # raised after an estimate that went through
+            raise
         except ContractLogicError as sale_error:
+            short = "MM38" in str(sale_error)
+            if is_revert(sale_error) and not short:
+                self._sale_retry_at.pop(position_id, None)
             if (not self.buy_limits or not is_revert(sale_error)
                     or any(code in str(sale_error) for code in NOT_A_SALE_PROBLEM)):
                 raise
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
+            if short:
+                # Before buying, so that no failure there can lose it.
+                self._sale_retry_at.setdefault(position_id, time.time() + DAY)
+                self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
             try:
-                receipt = await self._buy_and_liquidate(position_id, now)
-            except PurchaseRefused as refusal:
-                if "MM38" in str(sale_error):
-                    if isinstance(refusal, LenderWindow):
-                        raise sale_error  # that has its own, longer wait
-                    self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
+                receipt = await self._buy_and_liquidate(position_id)
+            except LenderWindow:
+                if short:
+                    raise sale_error  # that has its own, longer wait
                 raise
             if receipt is None:
                 raise
             return receipt
         return await self._mined(tx_hash, f"liquidation of position {position_id}")
 
-    async def _buy_and_liquidate(self, position_id: int, now: int) -> TxReceipt | None:
+    async def _buy_and_liquidate(self, position_id: int) -> TxReceipt | None:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
         reward in between. None when there is nothing we ever buy, PurchaseRefused when not now."""
         approvals: list[HexBytes] = []
         async with self._buy_lock:
             try:
+                now = await self._require_live_freeze(position_id)
                 return await self._buy(position_id, now, approvals)
             except (PurchaseRefused, NotEnoughEth) as e:
                 if approvals:
                     raise RefusedAfterApproval(f"after an approval: {e}") from e
                 raise
+
+    async def _require_live_freeze(self, position_id: int) -> int:
+        """The current block's time. Waiting for another purchase can outlast our freeze, and without one
+        the approvals would be paid for nothing."""
+        now = (await self.w3.eth.get_block("latest"))["timestamp"]
+        subject = await self.mm.subject_to_liquidation(position_id)
+        age = freeze_age(subject, now)
+        if (subject.status is not True or subject.liquidated or subject.liquidator != self.from_address
+                or age is None or age > MAX_FREEZE_DURATION - FREEZE_LAPSE_MARGIN):
+            raise PurchaseRefused("our freeze does not stand any more")
+        return now
 
     async def _offer(self, position_id: int, now: int) -> tuple[BuyQuote, int, int] | None:
         """The holdings and the most we would pay for them now, with the base asset's unit. Only reads.
@@ -538,9 +575,9 @@ class LiquidatorService:
             raise TxReverted(f"{what} reverted: tx {tx_hash.to_0x_hex()}")
         return receipt
 
-    async def _send_liquidate_tx(self, position_id: int) -> HexBytes:
+    async def _send_liquidate_tx(self, position_id: int, before_broadcast=None) -> HexBytes:
         return await self.send(
-            self.mm.contract.functions.liquidate(position_id, self.liquidate_address)
+            self.mm.contract.functions.liquidate(position_id, self.liquidate_address), before_broadcast
         )
 
     async def send(self, call, before_broadcast=None) -> HexBytes:

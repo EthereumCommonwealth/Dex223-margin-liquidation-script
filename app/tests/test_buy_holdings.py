@@ -130,6 +130,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     svc.from_address, svc.liquidate_address = US, RECEIVER
     svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until, svc._sale_retry_at = {}, {}, {}, {}
     svc._busy, svc._buy_lock, svc._window_not_started = set(), asyncio.Lock(), set()
+    svc._check_lock = asyncio.Lock()
     svc.frozen_positions, svc._refused_until = {7: 50}, {}
     svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
     svc.daily_limits = {BASE: Decimal(daily)}
@@ -184,6 +185,11 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
         return Hash(b"\x11" * 32)
 
     class Eth:
+        now = BLOCK["timestamp"]
+
+        async def get_block(self, _):
+            return {"timestamp": self.now}
+
         async def wait_for_transaction_receipt(self, tx_hash, timeout):
             if lost_receipt and sent[-1][0] == "multicall":
                 raise TimeoutError("no receipt")
@@ -494,6 +500,87 @@ async def test_an_old_sale_failure_is_forgotten_once_the_sale_works(monkeypatch)
     svc.send = send
     await svc.liquidate(7, BLOCK)
     assert svc._sale_retry_at == {} and 7 in svc.frozen_positions
+
+
+@pytest.mark.parametrize("fails", ["sale", "quote"])
+async def test_a_provider_error_does_not_lose_the_sale_failure(monkeypatch, fails):
+    """Otherwise the next lapse pays for a freeze although nothing changed."""
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit="999")
+    if fails == "sale":
+        await svc.liquidate(7, BLOCK)
+        svc._refused_until.clear()
+
+    async def broken(*_, **__):
+        raise Web3RPCError("rate limited")
+
+    if fails == "sale":
+        svc.send = broken
+    else:
+        svc.mm.buy_quote = broken
+    await svc.liquidate(7, BLOCK)
+    assert svc._sale_retry_at[7] > time.time() and svc._liquidate_attempts == {7: 1}
+
+
+async def test_a_purchase_does_not_wait_for_the_checks(monkeypatch):
+    svc, sent = build(monkeypatch)
+    await svc._check_lock.acquire()
+    await asyncio.wait_for(svc.liquidate(7, BLOCK), 1)
+    assert Repo.liquidated == [7]
+
+
+@pytest.mark.parametrize("starts", ["before the check", "during the check"])
+async def test_no_freeze_while_a_purchase_is_under_way(monkeypatch, starts):
+    """Its money still shows in the wallet, so a freeze that relies on it could be paid for nothing."""
+    svc, _ = build(monkeypatch)
+    svc._sale_retry_at = {7: time.time() + 9999}
+    froze, usd = [], svc.market.usd
+
+    async def freeze(pid, block):
+        froze.append(pid)
+
+    async def purchase_starts(token):
+        if not svc._buy_lock.locked():
+            await svc._buy_lock.acquire()
+        return await usd(token)
+
+    svc._freeze = freeze
+    if starts == "before the check":
+        await svc._buy_lock.acquire()
+    else:
+        svc.market.usd = purchase_starts
+    lapsed = {"number": 400, "timestamp": 4000}
+    await asyncio.wait_for(svc.liquidate(7, lapsed), 1)
+    assert froze == [] and svc.frozen_positions == {7: 50} and 7 in svc._sale_retry_at
+    assert svc._refused_until == {}, "the next block looks again"
+
+    svc._buy_lock.release()
+    svc.market.usd = usd
+    await svc.liquidate(7, lapsed)
+    assert froze == [7]
+
+
+async def test_a_failed_broadcast_still_shows_that_the_sale_works(monkeypatch):
+    svc, _ = build(monkeypatch)
+    svc._sale_retry_at = {7: time.time() + 9999}
+
+    async def send(call, before_broadcast=None):
+        await before_broadcast()
+        raise Web3RPCError("nonce too low")
+
+    svc.send = send
+    await svc.liquidate(7, BLOCK)
+    assert svc._sale_retry_at == {} and 7 in svc.frozen_positions
+
+
+async def test_no_approval_once_the_freeze_lapsed_while_waiting(monkeypatch):
+    svc, sent = build(monkeypatch)
+    await svc._buy_lock.acquire()
+    task = asyncio.create_task(svc.liquidate(7, BLOCK))
+    await asyncio.sleep(0.01)
+    svc.w3.eth.now = 4000
+    svc._buy_lock.release()
+    await task
+    assert sent == [] and 7 in svc.frozen_positions and svc._liquidate_attempts == {}
 
 
 async def test_waiting_positions_ask_for_prices_one_at_a_time(monkeypatch):
