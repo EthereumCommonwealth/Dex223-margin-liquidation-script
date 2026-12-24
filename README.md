@@ -60,12 +60,17 @@ LIQUIDATION_PRICE_PAIRS=0xFC86A38E97F63852B49b61d44Eee4f937251ae1A=USDCUSD,0xb16
   does.**
 - `LIQUIDATION_PRICE_PAIRS`: the [Kraken](https://docs.kraken.com/api/docs/rest-api/get-ticker-information) pair
   against USD for the base asset and for each token you are willing to buy (its ERC-20 address covers both versions).
-  The service does not buy for more than the holdings would sell for there, or while Kraken does not answer. A
+  The service only sends a purchase when the most it can cost is no more than the holdings would sell for there at
+  that moment, and never while Kraken does not answer. A
   token without a pair counts as worth nothing. Only the best bid is read, not how much it is for: list tokens with a
   deep market only.
-- When a purchase is refused, it tries again a minute later.
+- When a purchase is refused, it checks again every minute. That costs no gas while our one-hour freeze stands. When the
+  pool sale would also leave the lender short, a lapsed freeze is only renewed once the purchase would go through, or
+  when the lender-only time is over (at most a day), to try the pool again.
 - Run one instance per database: the daily limit is not shared between processes that buy at the same moment.
-- The wallet must hold the base asset, plus ETH for gas (keep at least 0.3 ETH, more when gas is expensive). The asset must support `approve` and `transferFrom`.
+- The wallet must hold the base asset, plus ETH for gas (keep at least 0.3 ETH, more when gas is expensive). When it
+  has too little, the service sends nothing and logs "Low balance". The asset must support `approve` and
+  `transferFrom`.
 - The purchase and the closing `liquidate` go in one transaction. It approves the module for the quoted price plus
   2%, never more than a limit.
 - **The bought tokens stay in the wallet and are not sold.** Their price can fall until you sell them.

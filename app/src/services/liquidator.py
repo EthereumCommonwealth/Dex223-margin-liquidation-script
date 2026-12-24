@@ -45,7 +45,9 @@ MAX_UINT256 = 2 ** 256 - 1
 DAY = 24 * 3600
 
 
-# How long to leave a position alone after a purchase was refused for a reason that may pass.
+# The most a purchase may cost, as a share of what the market pays for the holdings.
+MARKET_SHARE_BPS = 9950
+# How long to leave a position alone after a purchase was refused, or for lack of ETH.
 REFUSED_RETRY = 60
 
 
@@ -58,6 +60,14 @@ class PurchaseRefused(Exception):
 
 
 class LenderWindow(PurchaseRefused):
+    pass
+
+
+class RefusedAfterApproval(PurchaseRefused):
+    """Refused after we paid for an approval, so it counts as a failed attempt."""
+
+
+class NotEnoughEth(RuntimeError):
     pass
 
 
@@ -118,6 +128,9 @@ class LiquidatorService:
         self.buy_limits = settings.LIQUIDATION_BUY_LIMITS
         self.daily_limits = settings.LIQUIDATION_BUY_DAILY_LIMITS  # the same, over any 24 hours
         self.market = MarketPrice(settings.LIQUIDATION_PRICE_PAIRS)
+        # positionId -> unix time: the pool sale reverted MM38 and we refused to buy. Until then a lapsed
+        # freeze is renewed only for a purchase that would go through.
+        self._sale_retry_at: dict[int, float] = {}
         self._refused_until: dict[int, float] = {}  # positionId -> when to look at a refused purchase again
         # One purchase at a time: they share the wallet's balance and its allowance to the module.
         self._buy_lock = asyncio.Lock()
@@ -274,6 +287,7 @@ class LiquidatorService:
             age = freeze_age(subject, block["timestamp"])
             if age is not None and age > MAX_FREEZE_DURATION - FREEZE_LAPSE_MARGIN:
                 if age > MAX_FREEZE_DURATION:
+                    await self._require_reason_to_freeze(position_id, block["timestamp"])
                     logger.warning(f"Our freeze on position {position_id} has lapsed; renewing it")
                     self.frozen_positions.pop(position_id, None)
                     self._liquidate_attempts.pop(position_id, None)
@@ -288,12 +302,16 @@ class LiquidatorService:
             self.frozen_positions.pop(position_id, None)
             self._liquidate_attempts.pop(position_id, None)
             logger.info(f"Liquidated position {position_id} in block {receipt['blockNumber']}")
-        except PurchaseRefused as e:
-            # No purchase was sent, so this is no failed attempt. The position stays queued: giving it up would
-            # leave it alone until our freeze lapses, an hour for what may be a moment's outage.
-            self._refused_until[position_id] = time.time() + REFUSED_RETRY
-            logger.warning(f"Not buying position {position_id}: {e}")
         except Exception as e:
+            if isinstance(e, (PurchaseRefused, NotEnoughEth)):
+                self._refused_until[position_id] = time.time() + REFUSED_RETRY
+                if not isinstance(e, RefusedAfterApproval):
+                    # Nothing was sent, so this is no failed attempt. The position stays queued: giving it up
+                    # would leave it alone until our freeze lapses, an hour for what may be a moment's outage.
+                    if frozen_block is not None:  # renewing the freeze took it out
+                        self.frozen_positions[position_id] = frozen_block
+                    logger.warning(f"Position {position_id} has to wait: {e}")
+                    return
             if "MM38" in str(e):
                 # The sale would leave the lender short, and for LENDER_WINDOW after the module first
                 # recorded that, only the lender or its keeper may do it. Retrying, or re-freezing
@@ -325,6 +343,16 @@ class LiquidatorService:
                     f"(attempt {attempts}/{self.MAX_LIQUIDATE_ATTEMPTS}): {e}"
                 )
 
+    async def _require_reason_to_freeze(self, position_id: int, now: int) -> None:
+        """PurchaseRefused while a new freeze would only burn gas: neither way to close it is open."""
+        if time.time() < self._sale_retry_at.get(position_id, 0):
+            # A freeze that finds the position under water starts the lender-only window.
+            starts_window = (await self.mm.underwater_since(position_id) == 0
+                             and await self.mm.under_water(position_id))
+            if not starts_window and await self._offer(position_id, now) is None:
+                raise PurchaseRefused("nothing we buy")
+        self._sale_retry_at.pop(position_id, None)
+
     async def _loss_window_end(self, position_id: int) -> int:
         now = int(time.time())
         since = await self.mm.underwater_since(position_id)
@@ -352,9 +380,12 @@ class LiquidatorService:
             logger.warning(f"Position {position_id} cannot be sold into the pool ({sale_error})")
             try:
                 receipt = await self._buy_and_liquidate(position_id, now)
-            except LenderWindow:
+            except PurchaseRefused as refusal:
+                self._sale_retry_at.pop(position_id, None)
                 if "MM38" in str(sale_error):
-                    raise sale_error  # that has its own, longer wait
+                    if isinstance(refusal, LenderWindow):
+                        raise sale_error  # that has its own, longer wait
+                    self._sale_retry_at[position_id] = await self._loss_window_end(position_id)
                 raise
             if receipt is None:
                 raise
@@ -364,62 +395,90 @@ class LiquidatorService:
     async def _buy_and_liquidate(self, position_id: int, now: int) -> TxReceipt | None:
         """Buy all of the position's holdings and close it, in one transaction, so nobody can take the
         reward in between. None when there is nothing we ever buy, PurchaseRefused when not now."""
+        approvals: list[HexBytes] = []
         async with self._buy_lock:
-            quote = await self.mm.buy_quote(position_id)
-            base = quote.base_asset
-            if not quote.assets or base not in self.buy_limits:
-                return None
-            await self._require_may_buy(position_id, quote, now)
-
-            token = self.mm.erc20(base)
-            unit = 10 ** await token.functions.decimals().call()
-            purchases = PurchaseRepository(session_factory=self.sf)
-            spent = await purchases.spent(base, int(time.time()) - DAY, excluding=position_id)
-            most = {
-                "the limit for one position": int(self.buy_limits[base] * unit),
-                "what is left of the daily limit": int(self.daily_limits[base] * unit) - spent,
-                "what the wallet holds": await token.functions.balanceOf(self.from_address).call(),
-                "what the market pays for the holdings": await self._market_worth(quote, unit),
-            }
-            for what, amount in most.items():
-                if quote.cost > amount:
-                    raise PurchaseRefused(f"it costs {quote.cost} of {base}, more than {what} ({amount})")
-
-            # liquidateBuy takes no maximum price, so the allowance is the maximum: 2% above the quote
-            # for price moves until the transaction is mined, never above any of those.
-            allowance = await token.functions.allowance(self.from_address, self.mm.contract.address).call()
-            cap = min(quote.cost * 102 // 100, *most.values())
-            if not quote.cost <= allowance <= cap:
-                if allowance > 0:  # USDT refuses to change a standing allowance
-                    await self._approve(token, 0)
-                await self._approve(token, cap)
-                # Mining the approvals can take minutes.
-                worth = await self._market_worth(quote, unit)
-                if quote.cost > worth:
-                    raise PurchaseRefused(f"the market now pays {worth} of {base} for the holdings")
-
-            # An amount above the holding buys all of it, so a deposit made meanwhile leaves no rest.
-            encode = self.mm.contract.encode_abi
-            calls = [encode("liquidateBuy", args=[position_id, a, MAX_UINT256]) for a in quote.assets]
-            calls.append(encode("liquidate", args=[position_id, self.liquidate_address]))
-
-            # Recorded just before it is broadcast, so a crash or a lost receipt cannot hide a purchase from
-            # the daily limit. Taken back only when this attempt certainly spent nothing, and no earlier one
-            # may have.
-            first = False
-
-            async def record() -> None:
-                nonlocal first
-                first = await purchases.reserve(position_id, base, cap, int(time.time()))
-
             try:
-                tx_hash = await self.send(self.mm.contract.functions.multicall(calls), record)
-                logger.info(f"Buying the holdings of position {position_id} for about {quote.cost} of {base}")
-                return await self._mined(tx_hash, f"purchase and liquidation of position {position_id}")
-            except (TxReverted, Web3RPCError) as e:
-                if first and (isinstance(e, TxReverted) or "insufficient funds" in str(e)):
-                    await purchases.release(position_id)
+                return await self._buy(position_id, now, approvals)
+            except (PurchaseRefused, NotEnoughEth) as e:
+                if approvals:
+                    raise RefusedAfterApproval(f"after an approval: {e}") from e
                 raise
+
+    async def _offer(self, position_id: int, now: int) -> tuple[BuyQuote, int, int] | None:
+        """The holdings and the most we would pay for them now, with the base asset's unit. Only reads.
+        None when there is nothing we ever buy, PurchaseRefused when not now."""
+        quote = await self.mm.buy_quote(position_id)
+        base = quote.base_asset
+        if not quote.assets or base not in self.buy_limits:
+            return None
+        await self._require_may_buy(position_id, quote, now)
+
+        token = self.mm.erc20(base)
+        unit = 10 ** await token.functions.decimals().call()
+        spent = await PurchaseRepository(session_factory=self.sf).spent(
+            base, int(time.time()) - DAY, excluding=position_id)
+        most = {
+            "the limit for one position": int(self.buy_limits[base] * unit),
+            "what is left of the daily limit": int(self.daily_limits[base] * unit) - spent,
+            "what the wallet holds": await token.functions.balanceOf(self.from_address).call(),
+            # A little below the market, so that a small dip while the approvals are mined does not waste them.
+            "what the market backs": await self._market_worth(quote, unit) * MARKET_SHARE_BPS // 10_000,
+        }
+        for what, amount in most.items():
+            if quote.cost > amount:
+                raise PurchaseRefused(f"it costs {quote.cost} of {base}, more than {what} ({amount})")
+        # 2% above the quote for price moves until the transaction is mined, never above any of those.
+        return quote, min(quote.cost * 102 // 100, *most.values()), unit
+
+    async def _buy(self, position_id: int, now: int, approvals: list[HexBytes]) -> TxReceipt | None:
+        offer = await self._offer(position_id, now)
+        if offer is None:
+            return None
+        quote, cap, unit = offer
+        base = quote.base_asset
+        token = self.mm.erc20(base)
+        purchases = PurchaseRepository(session_factory=self.sf)
+
+        # liquidateBuy takes no maximum price, so the allowance is the maximum.
+        allowance = await token.functions.allowance(self.from_address, self.mm.contract.address).call()
+        if not quote.cost <= allowance <= cap:
+            if allowance > 0:  # USDT refuses to change a standing allowance
+                await self._approve(token, 0, approvals)
+            await self._approve(token, cap, approvals)
+            # Mining the approvals can take minutes. The module charges its price of that moment, up to
+            # the allowance, so the allowance is what the market has to back. The holdings and the state of
+            # their feeds may have changed too.
+            quote = await self.mm.buy_quote(position_id)
+            if not quote.assets:
+                raise PurchaseRefused("its holdings are gone")
+            await self._require_may_buy(position_id, quote, now)
+            worth = await self._market_worth(quote, unit)
+            if not quote.cost <= cap <= worth:
+                raise PurchaseRefused(f"prices moved: it now costs {quote.cost} of {base}, {cap} is approved "
+                                      f"and the market pays {worth}")
+
+        # An amount above the holding buys all of it, so a deposit made meanwhile leaves no rest.
+        encode = self.mm.contract.encode_abi
+        calls = [encode("liquidateBuy", args=[position_id, a, MAX_UINT256]) for a in quote.assets]
+        calls.append(encode("liquidate", args=[position_id, self.liquidate_address]))
+
+        # Recorded just before it is broadcast, so a crash or a lost receipt cannot hide a purchase from
+        # the daily limit. Taken back only when this attempt certainly spent nothing, and no earlier one
+        # may have.
+        first = False
+
+        async def record() -> None:
+            nonlocal first
+            first = await purchases.reserve(position_id, base, cap, int(time.time()))
+
+        try:
+            tx_hash = await self.send(self.mm.contract.functions.multicall(calls), record)
+            logger.info(f"Buying the holdings of position {position_id} for about {quote.cost} of {base}")
+            return await self._mined(tx_hash, f"purchase and liquidation of position {position_id}")
+        except (TxReverted, Web3RPCError) as e:
+            if first and (isinstance(e, TxReverted) or "insufficient funds" in str(e)):
+                await purchases.release(position_id)
+            raise
 
     async def _require_may_buy(self, position_id: int, quote: BuyQuote, now: int) -> None:
         base = quote.base_asset
@@ -464,8 +523,9 @@ class LiquidatorService:
             return True
         return await self.mm.is_loss_liquidator(position_id, self.from_address)
 
-    async def _approve(self, token, amount: int) -> None:
+    async def _approve(self, token, amount: int, sent: list[HexBytes]) -> None:
         tx_hash = await self.send(token.functions.approve(self.mm.contract.address, amount))
+        sent.append(tx_hash)
         await self._mined(tx_hash, f"approval of {amount} of {token.address}")
 
     async def _mined(self, tx_hash: HexBytes, what: str) -> TxReceipt:
@@ -506,11 +566,16 @@ class LiquidatorService:
             estimate = await call.estimate_gas({"from": self.from_address})
             gas = min(estimate * 13 // 10, self.MAX_TX_GAS)
 
-            # Room for the base fee to double: one transaction stuck below it would hold up every later one
-            # of this wallet. Only the actual base fee is charged, but the node wants the maximum in the
-            # wallet, so a wallet that has less gets less room.
+            # Room for the base fee to double. Only the actual base fee is charged, but the node wants the
+            # maximum in the wallet, so a wallet that has less gets less room. Not less than a quarter: one
+            # transaction stuck below the base fee would hold up every later one of this wallet.
             balance = await self.w3.eth.get_balance(self.from_address)
-            max_fee = max(base_fee + priority_fee, min(2 * base_fee + priority_fee, balance // gas))
+            max_fee = min(2 * base_fee + priority_fee, balance // gas)
+            least = base_fee * 5 // 4 + priority_fee
+            if max_fee < least:
+                logger.error(f"Low balance: {self.from_address} holds {balance} wei and needs {gas * least} for "
+                             f"this transaction. Nothing is sent until it is topped up or gas gets cheaper")
+                raise NotEnoughEth("the wallet has too little ETH for gas")
 
             tx = await call.build_transaction({
                 "from": self.from_address,

@@ -119,6 +119,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
           balance=10_000_000_000, allowance=0, leaves_loss=False, since=0, buy_error=None,
           lender=False, doubt=None, deposit=0, sale_data="0x08c379a0", under_water=False,
           daily="100000", bought=(), prices=None, lost_receipt=False, broadcast_error=None, erc20=None,
+          later_costs=(),
           subject=FROZEN, assets=(WETH,), status=1):
     monkeypatch.setattr(liq_mod, "PositionRepository", Repo)
     monkeypatch.setattr(liq_mod, "PurchaseRepository", Purchases)
@@ -127,7 +128,7 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     svc = LiquidatorService.__new__(LiquidatorService)
     svc.sf = None
     svc.from_address, svc.liquidate_address = US, RECEIVER
-    svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until = {}, {}, {}
+    svc._freeze_txs, svc._liquidate_attempts, svc._loss_window_until, svc._sale_retry_at = {}, {}, {}, {}
     svc._busy, svc._buy_lock, svc._window_not_started = set(), asyncio.Lock(), set()
     svc.frozen_positions, svc._refused_until = {7: 50}, {}
     svc.buy_limits = {BASE: Decimal(limit)} if limit else {}
@@ -142,8 +143,11 @@ def build(monkeypatch, *, sale_error="execution reverted: MM21", limit="5000", c
     async def read(pid):
         return subject
 
+    costs = [cost, *later_costs]
+
     async def quote(pid):
-        return BuyQuote(BASE, list(assets), [1_031_000_000] * len(assets), cost, leaves_loss)
+        now_costs = costs.pop(0) if len(costs) > 1 else costs[0]
+        return BuyQuote(BASE, list(assets), [1_031_000_000] * len(assets), now_costs, leaves_loss)
 
     async def underwater(pid):
         return since
@@ -417,13 +421,150 @@ async def test_an_erc223_holding_uses_the_pair_of_its_erc20_version(monkeypatch,
 async def test_the_approval_never_exceeds_the_market_value(monkeypatch):
     svc, sent = build(monkeypatch, prices={WETH: [Decimal("0.98")]})
     await svc.liquidate(7, BLOCK)
-    assert sent[0] == ("approve", 1_010_380_000)  # 1,031 * 0.98, below the quote plus 2%
+    assert sent[0] == ("approve", 1_005_328_100)  # 99.5% of 1,031 * 0.98, below the quote plus 2%
 
 
 async def test_a_small_market_dip_after_the_approvals_does_not_waste_them(monkeypatch):
     svc, sent = build(monkeypatch, prices={WETH: [Decimal("0.98"), Decimal("0.979")]})
     await svc.liquidate(7, BLOCK)
     assert [name for name, _ in sent] == ["approve", "multicall"]
+
+
+@pytest.mark.parametrize("case", [
+    {"prices": {WETH: [Decimal(1), Decimal("0.989")]}},  # 1,019.66 of holdings, 1,020 approved
+    {"later_costs": (1_020_000_001,)},                   # the oracle's price rose past the approval
+])
+async def test_never_sends_a_purchase_that_could_cost_more_than_the_market(monkeypatch, case):
+    svc, sent = build(monkeypatch, **case)
+    await svc.liquidate(7, BLOCK)
+    assert [name for name, _ in sent] == ["approve"]
+    assert svc._liquidate_attempts == {7: 1}, "approvals cost gas, so this must not repeat without end"
+    assert 7 in svc._refused_until
+
+
+async def test_repeated_approvals_end(monkeypatch):
+    svc, sent = build(monkeypatch, prices={WETH: [Decimal(1), Decimal("0.98")] * 10})
+    for _ in range(10):
+        svc._refused_until.clear()
+        for position_id in list(svc.to_liquidate(BLOCK)):
+            await svc.liquidate(position_id, BLOCK)
+    assert len(sent) == svc.MAX_LIQUIDATE_ATTEMPTS and 7 not in svc.frozen_positions
+
+
+@pytest.mark.parametrize("case", [
+    {"limit": "999"}, {"daily": "999"}, {"balance": 5}, {"deposit": 5}, {"doubt": "FeedDown"},
+    {"prices": {WETH: [Decimal("0.9")]}},
+])
+async def test_no_new_freeze_for_a_position_we_would_not_buy(monkeypatch, case):
+    """A freeze costs gas every hour. Everything else about a refused position is free to check."""
+    svc, sent = build(monkeypatch, sale_error="execution reverted: MM38", **case)
+    froze = []
+
+    async def freeze(pid, block):
+        froze.append(pid)
+
+    svc._freeze = freeze
+    await svc.liquidate(7, BLOCK)
+    lapsed = {"number": 400, "timestamp": 4000}
+    for _ in range(3):
+        svc._refused_until.clear()
+        await svc.liquidate(7, lapsed)
+    assert froze == [] and sent == [] and svc.frozen_positions == {7: 50}
+    assert svc._liquidate_attempts == {}
+
+    good, _ = build(monkeypatch)  # whatever was in the way is gone
+    svc.buy_limits, svc.daily_limits, svc.market = good.buy_limits, good.daily_limits, good.market
+    svc.mm.feed_doubt, svc.mm.erc223_deposit, svc.mm.erc20 = (
+        good.mm.feed_doubt, good.mm.erc223_deposit, good.mm.erc20)
+    svc._refused_until.clear()
+    await svc.liquidate(7, lapsed)
+    assert froze == [7] and svc._sale_retry_at == {}
+
+
+async def test_the_pool_is_tried_again_when_the_lender_only_window_ends(monkeypatch):
+    since = int(time.time()) - LENDER_WINDOW + 600
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit="999", since=since)
+    await svc.liquidate(7, BLOCK)
+    assert svc._sale_retry_at == {7: since + LENDER_WINDOW}
+
+
+@pytest.mark.parametrize("case", ["a day later", "under water", "another sale error"])
+async def test_a_refused_position_is_frozen_again_when_that_can_help(monkeypatch, case):
+    error = "MM21" if case == "another sale error" else "MM38"
+    svc, _ = build(monkeypatch, sale_error=f"execution reverted: {error}", limit="999",
+                   under_water=case == "under water")
+    froze = []
+
+    async def freeze(pid, block):
+        froze.append(pid)
+
+    svc._freeze = freeze
+    await svc.liquidate(7, BLOCK)
+    svc._refused_until.clear()
+    if case == "a day later":
+        svc._sale_retry_at[7] -= liq_mod.DAY
+    await svc.liquidate(7, {"number": 400, "timestamp": 4000})
+    assert froze == [7]
+
+
+@pytest.mark.parametrize("what", ["eth", "kraken", "feed", "asset"])
+async def test_any_refusal_after_an_approval_counts(monkeypatch, what):
+    """Approvals cost gas. Uncounted, they could repeat every minute until the wallet is empty."""
+    svc, sent = build(monkeypatch)
+    send, usd, doubt, quote = svc.send, svc.market.usd, svc.mm.feed_doubt, svc.mm.buy_quote
+
+    async def no_eth(call, before_broadcast=None):
+        if sent and not isinstance(call, tuple) and call.fn_name == "multicall":
+            raise liq_mod.NotEnoughEth("low")
+        return await send(call, before_broadcast)
+
+    async def no_price(token):
+        if sent:
+            raise NoMarketPrice(token)
+        return await usd(token)
+
+    async def doubtful(*args):
+        return "SecondDisagrees" if sent else await doubt(*args)
+
+    async def emptied(pid):
+        q = await quote(pid)
+        return BuyQuote(q.base_asset, [], [], 0, False) if sent else q
+
+    if what == "eth":
+        svc.send = no_eth
+    elif what == "kraken":
+        svc.market.usd = no_price
+    elif what == "feed":
+        svc.mm.feed_doubt = doubtful
+    else:
+        svc.mm.buy_quote = emptied
+    await svc.liquidate(7, BLOCK)
+    assert [name for name, _ in sent] == ["approve"], "nothing may be bought"
+    assert svc._liquidate_attempts == {7: 1} and Purchases.rows == {}
+
+
+async def test_a_freeze_that_cannot_be_renewed_for_lack_of_eth_stays_queued(monkeypatch):
+    svc, _ = build(monkeypatch)
+
+    async def freeze(pid, block):
+        raise liq_mod.NotEnoughEth("low")
+
+    svc._freeze = freeze
+    await svc.liquidate(7, {"number": 400, "timestamp": 4000})
+    assert svc.frozen_positions == {7: 50} and 7 in svc._refused_until
+
+
+async def test_too_little_eth_is_no_failed_attempt(monkeypatch):
+    svc, _ = build(monkeypatch)
+
+    async def send(call, before_broadcast=None):
+        raise liq_mod.NotEnoughEth("low")
+
+    svc.send = send
+    for _ in range(5):
+        svc._refused_until.clear()
+        await svc.liquidate(7, BLOCK)
+    assert 7 in svc.frozen_positions and svc._liquidate_attempts == {}
 
 
 async def test_a_price_outage_is_not_taken_for_the_lender_window(monkeypatch):
