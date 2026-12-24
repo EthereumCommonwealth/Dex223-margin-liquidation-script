@@ -481,6 +481,40 @@ async def test_no_new_freeze_for_a_position_we_would_not_buy(monkeypatch, case):
     assert froze == [7] and svc._sale_retry_at == {}
 
 
+async def test_an_old_sale_failure_is_forgotten_once_the_sale_works(monkeypatch):
+    """Otherwise a transaction that is not mined would leave the position alone although the pool is fine."""
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit="999")
+    await svc.liquidate(7, BLOCK)
+    assert 7 in svc._sale_retry_at
+    svc._refused_until.clear()
+
+    async def send(call, before_broadcast=None):
+        raise liq_mod.NotEnoughEth("low")
+
+    svc.send = send
+    await svc.liquidate(7, BLOCK)
+    assert svc._sale_retry_at == {} and 7 in svc.frozen_positions
+
+
+async def test_waiting_positions_ask_for_prices_one_at_a_time(monkeypatch):
+    svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit="999")
+    svc.frozen_positions = {pid: 50 for pid in range(5)}
+    svc._sale_retry_at = {pid: time.time() + 9999 for pid in range(5)}
+    usd, running, most = svc.market.usd, 0, 0
+
+    async def slow(token):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0)
+        running -= 1
+        return await usd(token)
+
+    svc.market.usd = slow
+    await asyncio.gather(*(svc.liquidate(pid, {"number": 400, "timestamp": 4000}) for pid in range(5)))
+    assert most == 1 and len(svc._refused_until) == 5
+
+
 async def test_the_pool_is_tried_again_when_the_lender_only_window_ends(monkeypatch):
     since = int(time.time()) - LENDER_WINDOW + 600
     svc, _ = build(monkeypatch, sale_error="execution reverted: MM38", limit="999", since=since)

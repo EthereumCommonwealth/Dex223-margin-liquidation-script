@@ -280,6 +280,7 @@ class LiquidatorService:
                 logger.info(f"Position {position_id} no longer liquidatable at block {block['number']}")
                 self.frozen_positions.pop(position_id, None)
                 self._liquidate_attempts.pop(position_id, None)
+                self._sale_retry_at.pop(position_id, None)
                 return
 
             # Once our freeze has lapsed, liquidate() only renews it. Sending it here used to be
@@ -349,8 +350,10 @@ class LiquidatorService:
             # A freeze that finds the position under water starts the lender-only window.
             starts_window = (await self.mm.underwater_since(position_id) == 0
                              and await self.mm.under_water(position_id))
-            if not starts_window and await self._offer(position_id, now) is None:
-                raise PurchaseRefused("nothing we buy")
+            if not starts_window:
+                async with self._buy_lock:  # one at a time, or many positions would flood the price source
+                    if await self._offer(position_id, now) is None:
+                        raise PurchaseRefused("nothing we buy")
         self._sale_retry_at.pop(position_id, None)
 
     async def _loss_window_end(self, position_id: int) -> int:
@@ -371,6 +374,7 @@ class LiquidatorService:
     async def _complete(self, position_id: int, now: int) -> TxReceipt:
         """Close a position we froze: sell its holdings into the Dex223 pool or, when that cannot be
         done and the operator allows it, buy them from the position ourselves."""
+        self._sale_retry_at.pop(position_id, None)  # the sale is tried right here
         try:
             tx_hash = await self._send_liquidate_tx(position_id)
         except ContractLogicError as sale_error:
@@ -381,7 +385,6 @@ class LiquidatorService:
             try:
                 receipt = await self._buy_and_liquidate(position_id, now)
             except PurchaseRefused as refusal:
-                self._sale_retry_at.pop(position_id, None)
                 if "MM38" in str(sale_error):
                     if isinstance(refusal, LenderWindow):
                         raise sale_error  # that has its own, longer wait
